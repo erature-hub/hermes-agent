@@ -224,6 +224,13 @@ type KanbanMessages = {
     gaveUpBody: string
     crashedTitle: string
     timedOutTitle: string
+    /** Titles for a failure on a card that is dead (blocked): no retry is
+     *  queued, so the default "will retry automatically" would be a lie. */
+    crashedBlockedTitle: string
+    gaveUpBlockedTitle: string
+    timedOutBlockedTitle: string
+    /** Body shared by the dead-card titles — the remedy is always an unblock. */
+    deadBody: string
     openKanban: string
     artifacts: (n: number) => string
   }
@@ -456,6 +463,10 @@ export const en: KanbanMessages = {
     gaveUpBody: 'Hermes couldn’t finish this task. Open Kanban to see why and reassign it.',
     crashedTitle: 'Task hit a problem — Hermes will retry it automatically',
     timedOutTitle: 'Task took too long — Hermes will retry it automatically',
+    crashedBlockedTitle: 'Task hit a problem — dead, needs unblocking',
+    gaveUpBlockedTitle: 'Task stopped — dead, needs unblocking',
+    timedOutBlockedTitle: 'Task took too long — dead, needs unblocking',
+    deadBody: 'No retry is queued for a blocked card — unblock it in Kanban to continue.',
     openKanban: 'Open Kanban',
     artifacts: (n: number) => `${n} artifacts`
   }
@@ -687,6 +698,10 @@ const ja: KanbanMessages = {
     gaveUpBody: 'Hermes はこのタスクを完了できませんでした。かんばんを開いて原因を確認し、再割り当てしてください。',
     crashedTitle: 'タスクで問題が発生 — Hermes が自動で再試行します',
     timedOutTitle: 'タスクに時間がかかりすぎました — Hermes が自動で再試行します',
+    crashedBlockedTitle: 'タスクで問題が発生 — 停止中、ブロック解除が必要です',
+    gaveUpBlockedTitle: 'タスクが停止しました — 停止中、ブロック解除が必要です',
+    timedOutBlockedTitle: 'タスクに時間がかかりすぎました — 停止中、ブロック解除が必要です',
+    deadBody: 'ブロック中のタスクは自動で再試行されません。かんばんでブロックを解除すると再開できます。',
     openKanban: 'かんばんを開く',
     artifacts: (n: number) => `成果物 ${n} 件`
   }
@@ -915,6 +930,10 @@ const zh: KanbanMessages = {
     gaveUpBody: 'Hermes 无法完成这个任务。打开看板查看原因并重新分配。',
     crashedTitle: '任务遇到问题 — Hermes 将自动重试',
     timedOutTitle: '任务耗时过长 — Hermes 将自动重试',
+    crashedBlockedTitle: '任务遇到问题 — 不再重试，需要解除受阻',
+    gaveUpBlockedTitle: '任务已停止 — 不再重试，需要解除受阻',
+    timedOutBlockedTitle: '任务耗时过长 — 不再重试，需要解除受阻',
+    deadBody: '受阻的任务不会自动重试。在看板中解除受阻后才能继续。',
     openKanban: '打开看板',
     artifacts: (n: number) => `${n} 个产物`
   }
@@ -1143,6 +1162,10 @@ const zhHant: KanbanMessages = {
     gaveUpBody: 'Hermes 無法完成這個任務。開啟看板查看原因並重新指派。',
     crashedTitle: '任務遇到問題 — Hermes 將自動重試',
     timedOutTitle: '任務耗時過長 — Hermes 將自動重試',
+    crashedBlockedTitle: '任務遇到問題 — 不再重試，需要解除阻擋',
+    gaveUpBlockedTitle: '任務已停止 — 不再重試，需要解除阻擋',
+    timedOutBlockedTitle: '任務耗時過長 — 不再重試，需要解除阻擋',
+    deadBody: '受阻的任務不會自動重試。在看板中解除阻擋後才能繼續。',
     openKanban: '開啟看板',
     artifacts: (n: number) => `${n} 個產物`
   }
