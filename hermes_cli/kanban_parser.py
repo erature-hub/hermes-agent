@@ -165,6 +165,9 @@ _SPECS = [
                   "newlines or flag-like lines survive shell quoting. "
                   "Mutually exclusive with --body."),
         _arg("--assignee", help="Profile name to assign"),
+        _arg("--allow-unknown-assignee", action="store_true",
+             help="Create the card even when this host has no profile by that name "
+                  "(for a card bound for a profile that runs on another host)."),
         _arg("--parent", action="append", default=[], help="Parent task id (repeatable)"),
         _arg("--workspace",
              help="scratch | worktree | worktree:<path> | dir:<path> (default: scratch; "
@@ -248,7 +251,10 @@ _SPECS = [
     ], aliases=["ls"], help="List tasks"),
     _cmd("show", [_TASK_ID, _json_flag(), *_run_state_args("filter listed runs by task_runs column")],
          help="Show a task with comments + events"),
-    _cmd("assign", [_TASK_ID, _arg("profile", help="Profile name (or 'none' to unassign)")],
+    _cmd("assign", [_TASK_ID, _arg("profile", help="Profile name (or 'none' to unassign)"),
+                    _arg("--allow-unknown-assignee", action="store_true",
+                         help="Assign even when this host has no profile by that name "
+                              "(for a card bound for a profile that runs on another host).")],
          help="Assign or reassign a task"),
     _cmd("set-model", [
         _TASK_ID,
@@ -263,6 +269,9 @@ _SPECS = [
         _arg("profile", help="New profile name (or 'none' to unassign)"),
         _arg("--reclaim", action="store_true",
              help="Release any active claim before reassigning (required if task is running)"),
+        _arg("--allow-unknown-assignee", action="store_true",
+             help="Reassign even when this host has no profile by that name "
+                  "(for a card bound for a profile that runs on another host)."),
         _RECLAIM_REASON,
     ], help="Reassign a task to a different profile, optionally reclaiming first"),
     _cmd("diagnostics", [

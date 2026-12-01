@@ -30,6 +30,19 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
+# The assignee-lane verdict lives in a sibling module (this file is over its
+# FILE_LINES cap; the ratchet only lets it shrink). Re-exported because the CLI,
+# the dispatcher and the diagnostics all reach for it through ``kanban_db``.
+from hermes_cli.kanban_db_lane import (
+    LANE_LIVE,
+    LANE_UNKNOWN,
+    LANE_UNVERIFIED,
+    assignee_lane_state,
+    list_profiles_on_disk,
+    live_profile_names,
+    record_nonspawnable_skip,
+    unknown_assignee,
+)
 from toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
@@ -4133,26 +4146,6 @@ def read_worker_log(
 
 
 # --- Assignee enumeration (known profiles + per-profile board stats) ---
-
-def list_profiles_on_disk() -> list[str]:
-    """Profiles with a ``config.yaml`` plus the implicit ``default``; reads paths
-    directly to avoid importing ``hermes_cli.profiles`` at startup."""
-    try:
-        from hermes_constants import get_default_hermes_root
-        default_root = get_default_hermes_root()
-        profiles_dir = default_root / "profiles"
-    except Exception:
-        return []
-
-    names: set[str] = set()
-    if default_root.exists():
-        names.add("default")
-    if profiles_dir.is_dir():
-        try:
-            names.update(e.name for e in profiles_dir.iterdir() if e.is_dir() and (e / "config.yaml").is_file())  # config-reader: ok — profile directory discovery marker
-        except OSError:
-            pass
-    return sorted(names)
 
 
 def known_assignees(conn: sqlite3.Connection) -> list[dict]:

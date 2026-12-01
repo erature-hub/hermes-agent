@@ -332,6 +332,36 @@ def _cmd_assignees(args: argparse.Namespace) -> int:
     return 0
 
 
+def _refuse_unknown_assignee(assignee: str | None, args: argparse.Namespace) -> int | None:
+    """Refuse an assignee this host has no profile for; ``None`` means proceed.
+
+    A card assigned to a name that is not a profile is a dead card: it waits
+    forever while the UI blames a misspelling. Measured 2026-11-28 -- a card sat
+    READY for 23 h on ``assignee=era`` (an identity, not a lane) and its detail
+    view showed ``403 profile_scope_mismatch`` from the session router trying to
+    resolve the fictional profile.
+
+    The check is refused only on a DEFINITE "not here" (``kb.unknown_assignee``
+    returns ``None`` when resolution is unavailable), and
+    ``--allow-unknown-assignee`` keeps the legitimate case: a card bound for a
+    profile that runs on another host.
+    """
+    if not assignee or getattr(args, "allow_unknown_assignee", False):
+        return None
+    unknown = kb.unknown_assignee(assignee)
+    if not unknown:
+        return None
+    live = ", ".join(kb.live_profile_names()) or "(none discovered on this host)"
+    return _err(
+        f"kanban: no profile named {unknown!r} on this host, so a card assigned to it "
+        f"could never be dispatched.\n"
+        f"        Live profiles: {live}\n"
+        f"        Pass --allow-unknown-assignee if this card is bound for a profile on "
+        f"another host.",
+        2,
+    )
+
+
 def _cmd_create(args: argparse.Namespace) -> int:
     from agent.delegation_context import is_dispatcher_owned_worker_context
 
@@ -362,9 +392,18 @@ def _cmd_create(args: argparse.Namespace) -> int:
                     "use 1 to trip on the first failure.", 2)
     from hermes_cli.kanban_assignee_guard import assignee_advisory, assignee_refusal
 
+    # Two refusals, deliberately in this order. A display name (``era`` for
+    # ``default``) is a config error about a profile that is RIGHT HERE, so it is
+    # never bypassable -- the same label would be wrong on any host, because the
+    # canonical id is what every host resolves. Only after that does the broader
+    # "no such profile anywhere on this host" check run, and that one yields to
+    # ``--allow-unknown-assignee`` for a card bound for another home's lane.
     refusal = assignee_refusal(args.assignee)
     if refusal:
         return _err(f"kanban: {refusal}", 2)
+    refused = _refuse_unknown_assignee(args.assignee, args)
+    if refused is not None:
+        return refused
     with kbc.connect_closing() as conn:
         task_id = kb.create_task(
             conn, title=args.title, body=body, assignee=args.assignee,
@@ -585,6 +624,11 @@ def _cmd_assign(args: argparse.Namespace) -> int:
     refusal = assignee_refusal(profile)
     if refusal:
         return _err(f"kanban: {refusal}", 2)
+    # `assign` is the single-card spelling of `reassign`: same refusal, so a
+    # live card cannot be handed to a lane that does not exist.
+    refused = _refuse_unknown_assignee(profile, args)
+    if refused is not None:
+        return refused
     with kbc.connect_closing() as conn:
         ok = kb.assign_task(conn, args.task_id, profile)
     return _ok_or_err(ok, f"no such task: {args.task_id}",
@@ -626,6 +670,9 @@ def _cmd_reassign(args: argparse.Namespace) -> int:
     refusal = assignee_refusal(profile)
     if refusal:
         return _err(f"kanban: {refusal}", 2)
+    refused = _refuse_unknown_assignee(profile, args)
+    if refused is not None:
+        return refused
     with kbc.connect_closing() as conn:
         ok = kb.reassign_task(conn, args.task_id, profile, reclaim_first=reclaim, reason=getattr(args, "reason", None))
     return _ok_or_err(

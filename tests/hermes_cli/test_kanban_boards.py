@@ -354,10 +354,14 @@ class TestCLI:
         assert _cli(["boards", "create", "projA"], env_extra=env).returncode == 0
         assert _cli(["boards", "create", "projB"], env_extra=env).returncode == 0
 
-        # Create one task on each via --board.
-        r = _cli(["--board", "projA", "create", "Task A", "--assignee", "dev"], env_extra=env)
+        # Create one task on each via --board. ``--allow-unknown-assignee``:
+        # this temp home has no "dev" profile, and lane validation is not what
+        # this test is about.
+        r = _cli(["--board", "projA", "create", "Task A", "--assignee", "dev",
+                  "--allow-unknown-assignee"], env_extra=env)
         assert r.returncode == 0, r.stderr
-        r = _cli(["--board", "projB", "create", "Task B", "--assignee", "dev"], env_extra=env)
+        r = _cli(["--board", "projB", "create", "Task B", "--assignee", "dev",
+                  "--allow-unknown-assignee"], env_extra=env)
         assert r.returncode == 0, r.stderr
 
         # list on each board only shows its own.
