@@ -219,16 +219,41 @@ class PerChatUpdateProcessor(SimpleUpdateProcessor):
                 prev.add_done_callback(release)
 
 
-def build_update_processor(adapter) -> PerChatUpdateProcessor:
-    """``platforms.telegram.extra.max_concurrent_updates`` (default 32); bad values warn and fall back."""
-    name = adapter.name
-    raw = adapter.config.extra.get("max_concurrent_updates", DEFAULT_MAX_CONCURRENT_UPDATES)
+def build_update_processor(adapter, name: str | None = None) -> PerChatUpdateProcessor:
+    """``platforms.telegram.extra.max_concurrent_updates`` (default 32); bad values warn and fall back.
+
+    ``adapter`` is the current shape: the adapter object, from which the extra dict,
+    the display name and the topic-follow admission hook are read.
+
+    The legacy two-argument shape ``build_update_processor(extra_dict, name)`` is
+    accepted on purpose. A deployed plugin overlay is a literal snapshot, and its
+    absolute import of this module binds the CORE copy, so a stale overlay's old call
+    site would otherwise hard-fail the whole transport at connect time with
+    ``TypeError: build_update_processor() takes 1 positional argument but 2 were
+    given`` -- which is exactly how a stale overlay took Telegram down. Tolerating the
+    old shape costs nothing and cannot break a correct caller.
+    """
+    if isinstance(adapter, dict) and name is not None:
+        # Legacy 2-arg call from a stale overlay: (extra_dict, adapter_name).
+        # No adapter object exists here, so topic-follow adoption cannot be honoured.
+        extra = adapter
+        adopt = None
+        logger.warning(
+            "[%s] build_update_processor() called with the legacy 2-arg shape; "
+            "this plugin overlay is stale and should be re-synced from core",
+            name,
+        )
+    else:
+        name = adapter.name
+        extra = adapter.config.extra
+        adopt = adapter._admit_topic_follow
+    raw = extra.get("max_concurrent_updates", DEFAULT_MAX_CONCURRENT_UPDATES)
     limit = coerce_port(raw, 0)
     if limit < 1:
         logger.warning("[%s] Invalid max_concurrent_updates=%r; using %d",
                        name, raw, DEFAULT_MAX_CONCURRENT_UPDATES)
         limit = DEFAULT_MAX_CONCURRENT_UPDATES
-    return PerChatUpdateProcessor(limit, adopt=adapter._admit_topic_follow)
+    return PerChatUpdateProcessor(limit, adopt=adopt)
 
 
 class TelegramApplication(Application):
