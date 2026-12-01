@@ -15,6 +15,7 @@ import logging
 import mimetypes
 import os
 import re
+import time
 from pathlib import Path
 from urllib.parse import unquote as _unquote
 from typing import Any, Dict, List, Optional, Tuple
@@ -47,6 +48,45 @@ _RECONNECT_BASE_DELAY, _RECONNECT_MAX_DELAY, _RECONNECT_JITTER = 2.0, 60.0, 0.2 
 _POST_WITH_FILE_ERROR = "Failed to post with file"
 _MEDIA_MSG_TYPES = (("image/", MessageType.PHOTO), ("audio/", MessageType.VOICE))  # first match wins
 _INBOUND_CACHE_EXT = {"image/": ".png", "audio/": ".ogg"}  # mime prefix → default extension for cached media
+
+# Native slash-command + interactive-actions server (slash_server.py). Mattermost posts every slash
+# command and button press to ONE webhook, so exactly one adapter may own the port — a second
+# listener would fail with EADDRINUSE. ``slash_server_owner`` in config (MATTERMOST_SLASH_SERVER_OWNER)
+# names the bot that owns it; set it blank to disable the server.
+_SLASH_SERVER_PORT = 8066
+_SLASH_SERVER_OWNER_DEFAULT = "era"
+
+# DM catch-up: answer a DM that arrived while the gateway was restarting, but only from an explicitly
+# allowed user and only inside the window — an older post is stale context, not a live question.
+_DM_CATCH_UP_WINDOW_S = 60 * 60
+_DM_CATCH_UP_HANDLER_WAIT_S = 40.0  # the runner wires the message handler just after connect
+_DM_CATCH_UP_SETTLE_S = 1.0
+
+# Peer thread context: a peer-aware bot waits this long (polls × interval) for the other agent's
+# reply to land in the thread, so one deliberation answers both the human and the peer.
+_PEER_WAIT_POLLS, _PEER_WAIT_INTERVAL_S = 12, 1.5
+_PEER_CONTEXT_MAX_REPLIES, _PEER_CONTEXT_MAX_CHARS = 3, 1800
+
+
+async def _cleanup_quietly(runner: Any) -> None:
+    """Await ``runner.cleanup()`` without letting a shutdown error mask the disconnect."""
+    try:
+        await runner.cleanup()
+    except Exception as exc:  # health: allow BLE001 -- third-party teardown must not raise into disconnect
+        logger.debug("Mattermost: native slash server cleanup failed: %s", exc, exc_info=True)
+
+
+def _load_native_slash_server() -> Any:
+    """Import ``slash_server.py`` from this plugin directory (a plugin dir is not an importable package)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "mattermost_slash_server", Path(__file__).with_name("slash_server.py"))
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _with_mentions_disabled(payload: dict[str, Any]) -> dict[str, Any]:
@@ -115,6 +155,7 @@ class MattermostAdapter(BasePlatformAdapter):
         self._session: Any = None  # aiohttp.ClientSession
         self._ws: Any = None  # aiohttp.ClientWebSocketResponse
         self._ws_task: Optional[asyncio.Task] = None
+        self._catch_up_task: Optional[asyncio.Task] = None  # missed-DM replay, one per socket
         self._reconnect_task: Optional[asyncio.Task] = None
         self._closing = False
         # Reply mode: "thread" to nest replies, "off" for flat messages.
@@ -123,6 +164,77 @@ class MattermostAdapter(BasePlatformAdapter):
         self._last_post_status: Optional[int] = None  # POST-only, read by the broken-thread-root fallback
         self._last_post_error: str = ""
         self._dedup = MessageDeduplicator()
+        self._slash_runner: Any = None  # the native :8066 slash/actions server, when this bot owns it
+        self._root_id_cache: dict[str, str] = {}  # post_id → thread root_id (see _resolve_root_id)
+        self._peer_username_cache: dict[str, str] = {}  # user_id → @username (see _resolve_username)
+
+    # --- Native slash server + live-adapter registry ---
+
+    def _owns_native_slash_server(self) -> bool:
+        """Whether this adapter is the one that owns the :8066 slash-command server."""
+        owner = str(_extra_or_secret(
+            self.config.extra, "slash_server_owner", "MATTERMOST_SLASH_SERVER_OWNER",
+            _SLASH_SERVER_OWNER_DEFAULT, blank_is_unset=False)).strip().lstrip("@").lower()
+        return bool(owner) and (self._bot_username or "").lower() == owner
+
+    def _register_live_adapter(self) -> None:
+        """Publish this adapter on ``sys._hermes_mattermost_adapters`` (username/user_id → adapter).
+
+        The registry is how out-of-process helpers and the slash server reach a live adapter; it is
+        process-global by design because one gateway process serves every multiplexed profile.
+        """
+        import sys
+
+        reg = getattr(sys, "_hermes_mattermost_adapters", None)
+        if not isinstance(reg, dict):
+            reg = {"by_username": {}, "by_user_id": {}}
+            sys._hermes_mattermost_adapters = reg
+        by_username = reg.setdefault("by_username", {})
+        by_user_id = reg.setdefault("by_user_id", {})
+        if self._bot_username:
+            by_username[self._bot_username.lower()] = self
+        if self._owner_profile:
+            by_username[str(self._owner_profile).lower()] = self
+        if self._bot_user_id:
+            by_user_id[self._bot_user_id] = self
+
+    def _unregister_live_adapter(self) -> None:
+        """Drop this adapter's registry entries — only where the entry still points at this instance."""
+        import sys
+
+        reg = getattr(sys, "_hermes_mattermost_adapters", None)
+        if not isinstance(reg, dict):
+            return
+        by_username = reg.get("by_username") or {}
+        by_user_id = reg.get("by_user_id") or {}
+        for key in ((self._bot_username or "").lower(), str(self._owner_profile or "").lower()):
+            if key and by_username.get(key) is self:
+                by_username.pop(key, None)
+        if self._bot_user_id and by_user_id.get(self._bot_user_id) is self:
+            by_user_id.pop(self._bot_user_id, None)
+
+    async def _start_native_slash_server(self, *, replace: bool = False) -> None:
+        """Start the native :8066 slash-command + interactive-actions server on this adapter.
+
+        ``replace`` first stops the runner already installed (plugin reload keeps the process, so a
+        hot swap is the only way the new module bytes reach the port). A port that is already taken
+        by a foreign process is logged and swallowed: losing slash commands must not cost the
+        transport its connection.
+        """
+        if self._slash_runner is not None:
+            if not replace:
+                return
+            previous, self._slash_runner = self._slash_runner, None
+            await _cleanup_quietly(previous)
+        try:
+            module = _load_native_slash_server()
+            if module is None:
+                logger.warning("Mattermost: slash_server.py is missing next to the adapter")
+                return
+            self._slash_runner = await module.start_slash_server(_SLASH_SERVER_PORT)
+        except Exception as exc:  # health: allow BLE001 -- a broken slash server must not cost the transport
+            logger.warning("Mattermost: failed to start the native slash server on :%d: %s",
+                           _SLASH_SERVER_PORT, exc, exc_info=True)
 
     def _is_configured_bot_user(self, user_id: str) -> bool:
         """Whether an inbound Mattermost sender is an explicitly configured peer bot.
@@ -254,8 +366,11 @@ class MattermostAdapter(BasePlatformAdapter):
             await self._session.close()
             return False
         self._bot_user_id, self._bot_username = me["id"], me.get("username", "")
+        self._register_live_adapter()
         logger.info(
             "Mattermost: authenticated as @%s (%s) on %s", self._bot_username, self._bot_user_id, self._base_url)
+        if self._owns_native_slash_server():
+            await self._start_native_slash_server()
         self._ws_task = asyncio.create_task(self._ws_loop())
         self._mark_connected()
         self._wire_plugin_handlers(None)  # plugin-registered native handlers
@@ -263,6 +378,11 @@ class MattermostAdapter(BasePlatformAdapter):
 
     async def disconnect(self) -> None:
         self._closing = True
+        slash_runner, self._slash_runner = self._slash_runner, None
+        if slash_runner is not None:
+            await _cleanup_quietly(slash_runner)
+        self._unregister_live_adapter()
+        await cancel_task(self._catch_up_task)
         await cancel_task(self._ws_task)
         if self._reconnect_task and not self._reconnect_task.done():
             self._reconnect_task.cancel()
@@ -274,11 +394,20 @@ class MattermostAdapter(BasePlatformAdapter):
         logger.info("Mattermost: disconnected")
 
     async def _resolve_root_id(self, post_id: str) -> str:
-        """Resolve a post_id to its thread root_id (a reply's own ID causes "Invalid RootId parameter")."""
+        """Resolve a post_id to its thread root_id (a reply's own ID causes "Invalid RootId parameter").
+
+        Cached: every outbound turn resolves the same root, and an in-thread reply carries a root_id
+        already (``_handle_ws_event`` seeds it), so the lookup is usually free.
+        """
         if not post_id:
             return post_id
+        cached = self._root_id_cache.get(post_id)
+        if cached:
+            return cached
         data = await self._api_get(f"posts/{post_id}")
-        return data["root_id"] if data and data.get("root_id") else post_id
+        resolved = data["root_id"] if data and data.get("root_id") else post_id
+        self._root_id_cache[post_id] = resolved
+        return resolved
 
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: _Metadata = None) -> SendResult:
@@ -503,6 +632,62 @@ class MattermostAdapter(BasePlatformAdapter):
             await asyncio.sleep(delay + delay * _RECONNECT_JITTER * random.random())
             delay = min(delay * 2, _RECONNECT_MAX_DELAY)
 
+    async def _catch_up_missed_dms(self) -> None:
+        """Answer a DM that arrived while the gateway was restarting.
+
+        Mattermost does not redeliver posts missed while the socket was down, so on connect each
+        explicitly allowed user's DM channel is checked and the latest post replayed when the bot
+        still owes it an answer: the post is that user's own, carries no system type, and landed
+        inside ``_DM_CATCH_UP_WINDOW_S``.
+        """
+        try:
+            for _ in range(int(_DM_CATCH_UP_HANDLER_WAIT_S)):
+                if self._closing or self._message_handler is not None:
+                    break
+                await asyncio.sleep(1.0)
+            await asyncio.sleep(_DM_CATCH_UP_SETTLE_S)
+            if self._closing or not self._session or not self._bot_user_id or self._message_handler is None:
+                return
+            allowed_users = _channel_id_set(_extra_or_secret(
+                self.config.extra, "allowed_users", "MATTERMOST_ALLOWED_USERS", "", blank_is_unset=False))
+            now_ms = int(time.time() * 1000)
+            for user_id in sorted(allowed_users):
+                if user_id == self._bot_user_id:
+                    continue
+                try:
+                    await self._catch_up_one_dm(user_id, now_ms)
+                except Exception as inner:  # health: allow BLE001 -- one broken DM channel, not all of them
+                    logger.debug("Mattermost: DM catch-up skipped for %s: %s", user_id, inner, exc_info=True)
+        except Exception as exc:  # health: allow BLE001 -- catch-up is an extra; never cost the listener
+            logger.debug("Mattermost: DM catch-up error: %s", exc, exc_info=True)
+
+    async def _catch_up_one_dm(self, user_id: str, now_ms: int) -> None:
+        """Replay one user's latest DM post when the bot owes it an answer inside the window."""
+        channel = await self._api_post("channels/direct", [self._bot_user_id, user_id])
+        channel_id = channel.get("id") if isinstance(channel, dict) else None
+        if not channel_id:
+            return
+        recent = await self._api_get(f"channels/{channel_id}/posts?per_page=5")
+        order = (recent.get("order") if isinstance(recent, dict) else None) or []
+        posts = (recent.get("posts") if isinstance(recent, dict) else None) or {}
+        latest = posts.get(order[0]) if order else None
+        if not isinstance(latest, dict):
+            return
+        age_ms = now_ms - int(latest.get("create_at") or 0)
+        unanswered = (latest.get("user_id") == user_id
+                      and not latest.get("type")
+                      and bool((latest.get("message") or "").strip())
+                      and 0 <= age_ms <= _DM_CATCH_UP_WINDOW_S * 1000)
+        if not unanswered:
+            return
+        username = await self._resolve_username(user_id)
+        logger.info("Mattermost (@%s): catching up unanswered DM post %s from @%s",
+                    self._bot_username, latest.get("id"), username)
+        await self._handle_ws_event({
+            "event": "posted",
+            "data": {"post": json.dumps(latest), "channel_type": "D", "sender_name": f"@{username}"},
+        })
+
     async def _ws_connect_and_listen(self) -> None:
         """Single WebSocket session: connect, authenticate, process events."""
         ws_url = re.sub(r"^http", "ws", self._base_url) + "/api/v4/websocket"  # https→wss, http→ws
@@ -510,6 +695,7 @@ class MattermostAdapter(BasePlatformAdapter):
         self._ws = await self._session.ws_connect(ws_url, heartbeat=30.0)
         await self._ws.send_json({"seq": 1, "action": "authentication_challenge", "data": {"token": self._token}})
         logger.info("Mattermost: WebSocket connected and authenticated")
+        self._catch_up_task = asyncio.create_task(self._catch_up_missed_dms())
 
         async for raw_msg in self._ws:
             if self._closing:
@@ -582,6 +768,88 @@ class MattermostAdapter(BasePlatformAdapter):
                 logger.warning("Mattermost: error downloading file %s: %s", fid, exc)
         return media_urls, media_types
 
+    async def _resolve_username(self, user_id: str) -> str:
+        """Resolve a Mattermost user_id to its @username (cached on the adapter)."""
+        if not user_id:
+            return ""
+        cached = self._peer_username_cache.get(user_id)
+        if cached:
+            return cached
+        user = await self._api_get(f"users/{user_id}")
+        username = (user.get("username") if isinstance(user, dict) else None) or user_id[:8]
+        self._peer_username_cache[user_id] = username
+        return username
+
+    def _peer_wait_required(self, raw_text: str) -> bool:
+        """Whether this bot waits for a peer agent's reply before deliberating.
+
+        A peer-aware bot (``rayze`` by default, ``peer_wait_bots``/``MATTERMOST_PEER_WAIT_BOTS``
+        overrides, blank disables) waits so one turn answers both the human and the peer. An explicit
+        mention of only this bot means the human wants it answered now, not after the peer.
+        """
+        bots = {name.lstrip("@").lower() for name in _channel_id_set(_extra_or_secret(
+            self.config.extra, "peer_wait_bots", "MATTERMOST_PEER_WAIT_BOTS", "rayze", blank_is_unset=False))}
+        if (self._bot_username or "").lower() not in bots:
+            return False
+        mentioned = {token.lstrip("@").lower() for token in (raw_text or "").split() if token.startswith("@")}
+        return not (mentioned & bots) or bool(mentioned - {self._bot_username.lower()})
+
+    async def _enrich_with_peer_thread_context(
+        self, thread_id: Optional[str], post_id: str, sender_id: str,
+        post_create_at: int, raw_text: str, cleaned_text: str, is_dm: bool
+    ) -> str:
+        """Prepend recent peer-agent replies from the same thread so one turn sees the whole exchange.
+
+        Only channel threads are enriched: a DM has no peer agent in it, and a slash command must
+        arrive verbatim. Any failure returns the message untouched — context is an enhancement.
+        """
+        if is_dm or not thread_id or cleaned_text.startswith("/"):
+            return cleaned_text
+        try:
+            if self._peer_wait_required(raw_text):
+                for _ in range(_PEER_WAIT_POLLS):
+                    await asyncio.sleep(_PEER_WAIT_INTERVAL_S)
+                    if await self._thread_has_peer_reply(thread_id, post_id, sender_id, post_create_at):
+                        break
+            thread = await self._api_get(f"posts/{thread_id}/thread")
+            posts = (thread.get("posts") if isinstance(thread, dict) else None) or {}
+            peer_posts = [
+                post for post in posts.values()
+                if isinstance(post, dict)
+                and post.get("id") != post_id
+                and post.get("user_id") not in {self._bot_user_id, sender_id}
+                and (post.get("message") or "").strip()
+            ]
+            if not peer_posts:
+                return cleaned_text
+            peer_posts.sort(key=lambda post: int(post.get("create_at") or 0))
+            lines = ["[Mattermost Thread Context — Recent Peer Agent Replies in This Thread:]"]
+            for post in peer_posts[-_PEER_CONTEXT_MAX_REPLIES:]:
+                username = await self._resolve_username(str(post.get("user_id") or ""))
+                snippet = (post.get("message") or "").strip()
+                if len(snippet) > _PEER_CONTEXT_MAX_CHARS:
+                    snippet = snippet[:_PEER_CONTEXT_MAX_CHARS] + "…"
+                lines.append(f"@{username}: {snippet}")
+            lines.append("---\n[Latest Message]:\n" + cleaned_text)
+            return "\n\n".join(lines)
+        except Exception as exc:  # health: allow BLE001 -- enrichment is an extra; the turn still runs
+            logger.debug("Mattermost: peer thread context skipped: %s", exc, exc_info=True)
+            return cleaned_text
+
+    async def _thread_has_peer_reply(self, thread_id: str, post_id: str, sender_id: str,
+                                     post_create_at: int) -> bool:
+        """Whether a peer agent has already answered in this thread after ``post_create_at``."""
+        thread = await self._api_get(f"posts/{thread_id}/thread")
+        posts = (thread.get("posts") if isinstance(thread, dict) else None) or {}
+        return any(
+            isinstance(post, dict)
+            and post.get("id") != post_id
+            and post.get("user_id") not in {self._bot_user_id, sender_id}
+            and int(post.get("create_at") or 0) >= post_create_at
+            and (post.get("message") or "").strip()
+            for post in posts.values()
+        )
+
     async def _handle_ws_event(self, event: dict[str, Any]) -> None:
         if event.get("event") != "posted":
             return
@@ -595,7 +863,8 @@ class MattermostAdapter(BasePlatformAdapter):
         if sender_id == self._bot_user_id or post.get("type") or self._dedup.is_duplicate(post_id):
             return
         channel_id, is_dm = post.get("channel_id", ""), data.get("channel_type", "O") == "D"
-        message_text = post.get("message", "")
+        raw_message_text = post.get("message", "")
+        message_text = raw_message_text
         if not is_dm:  # DMs need no gating; channels are mention-gated.
             message_text = self._apply_channel_gating(channel_id, message_text)
             if message_text is None:
@@ -604,6 +873,8 @@ class MattermostAdapter(BasePlatformAdapter):
         thread_id = post.get("root_id") or None
         if not thread_id and self._reply_mode == "thread" and not is_dm and post_id:
             thread_id = post_id
+        if post_id:  # seed the cache so outbound replies need no extra lookup for this post
+            self._root_id_cache[post_id] = thread_id or post_id
         if message_text[:1].isspace() and message_text.lstrip().startswith("/"):
             message_text = message_text.lstrip()
         chat_type = _CHANNEL_TYPE_MAP.get(data.get("channel_type", "O"), "channel")
@@ -625,6 +896,11 @@ class MattermostAdapter(BasePlatformAdapter):
                             MessageType.DOCUMENT)
         else:
             msg_type = MessageType.TEXT
+        if msg_type != MessageType.COMMAND:
+            message_text = await self._enrich_with_peer_thread_context(
+                thread_id=thread_id, post_id=post_id, sender_id=sender_id,
+                post_create_at=int(post.get("create_at") or 0), raw_text=raw_message_text,
+                cleaned_text=message_text, is_dm=is_dm)
         source = self.build_source(
             chat_id=channel_id, chat_type=chat_type,
             user_id=sender_id, user_name=data.get("sender_name", "").lstrip("@") or sender_id,
@@ -774,6 +1050,36 @@ _PLATFORM_HINT = (
 )
 
 
+def _hot_swap_native_slash_server(adapter: MattermostAdapter) -> None:
+    """Re-install the :8066 server on a live adapter so the port serves the reloaded module's code."""
+    ws_task = getattr(adapter, "_ws_task", None)
+    loop = ws_task.get_loop() if hasattr(ws_task, "get_loop") else None
+    if loop is None or loop.is_closed():
+        return
+    loop.call_soon_threadsafe(lambda: asyncio.create_task(adapter._start_native_slash_server(replace=True)))
+
+
+def _refresh_live_mattermost_adapters() -> None:
+    """Bounce the :8066 server for the adapters a plugin reload left running.
+
+    ``sys._hermes_mattermost_adapters`` outlives this module (it is a process attribute), so a
+    reload can find the live adapters without waiting for them to reconnect — but their slash
+    runner still serves the bytes it captured before the reload.
+    """
+    import sys
+
+    reg = getattr(sys, "_hermes_mattermost_adapters", None)
+    if not isinstance(reg, dict):
+        return
+    live: list[MattermostAdapter] = []
+    for adapter in [*(reg.get("by_user_id") or {}).values(), *(reg.get("by_username") or {}).values()]:
+        if adapter not in live:
+            live.append(adapter)
+    for adapter in live:
+        if getattr(adapter, "_slash_runner", None) is not None and adapter._owns_native_slash_server():
+            _hot_swap_native_slash_server(adapter)
+
+
 def register(ctx) -> None:
     """Plugin entry point — called by the Hermes plugin system."""
     from . import gateway_env  # env -> GatewayConfig bridge (gateway.config_env)
@@ -794,3 +1100,4 @@ def register(ctx) -> None:
         env_overrides=gateway_env.ENV_OVERRIDES,
         env_enable_credentials=gateway_env.ENV_ENABLE_CREDENTIALS, **gateway_env.AUTHZ,
     )
+    _refresh_live_mattermost_adapters()

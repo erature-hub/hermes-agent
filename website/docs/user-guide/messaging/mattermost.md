@@ -262,6 +262,49 @@ Behavior:
 
 See also: [admin/user slash command split](../../reference/slash-commands.md#permissions-and-adminuser-split).
 
+## Native slash commands and buttons (`:8066`)
+
+`plugins/platforms/mattermost/slash_server.py` serves Mattermost's **custom slash commands** and
+**interactive message buttons** from a small HTTP listener the adapter owns. Mattermost posts every
+custom slash command and every button press to one webhook, so exactly one adapter may bind the port:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MATTERMOST_SLASH_SERVER_OWNER` | `era` | Bot username whose adapter owns the listener. Set it blank to disable the server. |
+
+The port is fixed at `8066` (`_SLASH_SERVER_PORT` in the adapter) because the Mattermost slash-command
+and interactive-action registrations point at it.
+
+Point Mattermost at it under **System Console → Integrations → Slash Commands** (request URL
+`http://<gateway-host>:8066/slash`) and **Integrations → Interactive Actions** (URL
+`http://<gateway-host>:8066/actions`). The listener also runs a background watcher that posts
+task-board transitions to the channel named in `slash_server.py`.
+
+:::warning
+The listener binds `0.0.0.0` and does not authenticate the caller itself — it trusts the
+Mattermost server that reaches it. Keep `:8066` off the public internet and restrict it at the
+network layer.
+:::
+
+## Peer thread context
+
+In a shared channel, a peer-aware bot can wait briefly for another agent's reply in the same thread
+and then answer the human and the peer in one turn:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MATTERMOST_PEER_WAIT_BOTS` | `rayze` | Bot usernames that wait for a peer's reply before deliberating. Comma-separated; blank disables the wait. |
+
+The wait never applies to a DM, to a custom slash command, or when the message explicitly mentions
+only that bot. Recent peer replies are prepended to the turn as thread context.
+
+## Missed DMs after a restart
+
+Mattermost does not redeliver posts that arrived while a socket was down. On (re)connect the adapter
+checks each user in `MATTERMOST_ALLOWED_USERS` and answers their most recent DM when it is still
+owed a reply and landed within the last hour (`_DM_CATCH_UP_WINDOW_S`). Older posts are left alone —
+answering a stale question an hour late is worse than staying quiet.
+
 ## Troubleshooting
 
 ### Bot is not responding to messages
