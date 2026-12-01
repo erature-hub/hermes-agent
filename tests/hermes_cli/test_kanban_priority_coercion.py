@@ -15,8 +15,10 @@ the layer that owns the column:
 
 * every value the two write paths accept is stored with
   ``typeof(priority) = 'integer'``;
-* a tier name resolves through the SAME ladder the host bridge uses, so the
-  two writers agree on the meaning of a name;
+* a tier name resolves through the SAME ladder the AISuite surface renders —
+  ``backend/app/kanban_priority.py::PRIORITY_TIERS`` in the aisuite repo
+  (critical=20, high=10, medium=5, low=1) — so a native card crosses the sync
+  hop without being demoted;
 * integers stay verbatim (a clamp would move cards on the dispatch ladder);
 * the dispatch lane no longer promotes a named priority.
 """
@@ -36,6 +38,7 @@ if str(_WORKTREE) not in sys.path:
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_priority as kbp
 
 
 @pytest.fixture
@@ -71,16 +74,16 @@ def _stored(conn, task_id: str):
 @pytest.mark.parametrize(
     "written, stored",
     [
-        ("critical", 10),
+        ("critical", 20),
         ("high", 10),
         ("medium", 5),
         ("low", 1),
-        ("CRITICAL", 10),
+        ("CRITICAL", 20),
         ("Low", 1),
         ("  high  ", 10),
     ],
 )
-def test_create_task_maps_a_tier_name_onto_the_bridge_ladder(board, written, stored):
+def test_create_task_maps_a_tier_name_onto_the_aisuite_ladder(board, written, stored):
     tid = kb.create_task(board, title="tier", assignee="a", priority=written)
     assert _stored(board, tid) == (stored, "integer")
 
@@ -131,7 +134,7 @@ def test_create_task_default_rung_is_unchanged(board):
 @pytest.mark.parametrize(
     "written, stored",
     [
-        ("critical", 10),
+        ("critical", 20),
         ("  Medium ", 5),
         ("low", 1),
         ("urgent", 0),
@@ -159,7 +162,7 @@ def test_edit_task_reprioritized_event_carries_the_stored_value(board):
         (tid,),
     ).fetchone()
     assert row is not None
-    assert '"priority": 10' in row["payload"].replace("'", '"')
+    assert '"priority": 20' in row["payload"].replace("'", '"')
 
 
 def test_edit_task_leaves_priority_alone_when_it_is_omitted(board):
@@ -200,3 +203,61 @@ def test_every_ready_card_in_the_lane_is_integer_typed(board):
         for row in board.execute("SELECT DISTINCT typeof(priority) AS kind FROM tasks")
     }
     assert kinds == {"integer"}
+
+
+# ---------------------------------------------------------------------------
+# the ladder is the AISuite ladder — pinned, not remembered
+# ---------------------------------------------------------------------------
+
+#: The four rungs this module MUST speak, transcribed from the contract it
+#: mirrors: aisuite ``backend/app/kanban_priority.py::PRIORITY_TIERS`` (kanban
+#: card ``t_3b1a9073`` / PR #1031). That module lives in a DIFFERENT repository
+#: and checkout, so the pin is a literal on purpose — a drift has to fail here,
+#: not silently skip because the sibling tree is absent.
+_AISUITE_PRIORITY_TIERS = {"critical": 20, "high": 10, "medium": 5, "low": 1}
+
+
+def _aisuite_prio_name(rung: int) -> str:
+    """The aisuite reader's boundaries, verbatim.
+
+    ``aisuite/backend/app/api/operations/kanban.py::_prio_name`` delegates to
+    ``app.kanban_priority.tier_name``: ``>= 20`` critical, ``>= 10`` high,
+    ``>= 5`` medium, else low. Reproduced rather than imported for the same
+    reason as the table above.
+    """
+    if rung >= _AISUITE_PRIORITY_TIERS["critical"]:
+        return "critical"
+    if rung >= _AISUITE_PRIORITY_TIERS["high"]:
+        return "high"
+    if rung >= _AISUITE_PRIORITY_TIERS["medium"]:
+        return "medium"
+    return "low"
+
+
+def test_the_ladder_is_the_aisuite_ladder():
+    """One interchange table or two demotions — this is the parity pin."""
+    assert kbp.PRIORITY_TIERS == _AISUITE_PRIORITY_TIERS
+
+
+@pytest.mark.parametrize("name", sorted(_AISUITE_PRIORITY_TIERS))
+def test_every_rung_round_trips_through_the_aisuite_reader(name):
+    """Name -> rung -> name: a native card is not demoted on the sync hop."""
+    rung = kbp.priority_int(name)
+    assert rung == _AISUITE_PRIORITY_TIERS[name]
+    assert _aisuite_prio_name(rung) == name
+
+
+def test_critical_is_not_folded_onto_high():
+    """``critical`` keeps its own rung; a fold makes the top tier unreachable."""
+    critical = kbp.priority_int("critical")
+    assert critical == 20
+    assert critical > kbp.priority_int("high")
+    assert _aisuite_prio_name(critical) == "critical"
+
+
+def test_a_native_critical_create_reaches_the_aisuite_reader_as_critical(board):
+    """The acceptance case, end to end through the column and back."""
+    tid = kb.create_task(board, title="deck card", assignee="a", priority="critical")
+    stored, kind = _stored(board, tid)
+    assert (stored, kind) == (20, "integer")
+    assert _aisuite_prio_name(stored) == "critical"
