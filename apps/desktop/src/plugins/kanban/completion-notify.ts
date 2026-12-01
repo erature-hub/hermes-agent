@@ -25,6 +25,19 @@
  * mixes cursors; returning reuses prior cursor (never reset to current MAX).
  * Fail-closed: while a board's baseline is unknown, no event can be
  * classified so none is notified. Empty slug ('') suppressed.
+ *
+ * Truth contract: the cursor is an in-memory high-water mark, so it replays
+ * history after a restart — an event is not proof that the card is still in
+ * that state. The three kinds whose title promises an automatic retry
+ * ('crashed', 'gave_up', 'timed_out') therefore consult the card's CURRENT
+ * status via GET /tasks/:id before announcing. A finished card ('done',
+ * 'archived', 'cancelled') is suppressed: nothing is queued and the work may
+ * already have landed. A 'blocked' card is announced as dead/needs-unblocking,
+ * never as "will retry": dispatch_once only claims the ready and review lanes
+ * and only rescues 'running', and a failure trip flips the card to 'blocked'
+ * (kanban_db._record_task_failure), so a retry will never come without an
+ * explicit unblock. An unreadable status keeps the default copy — a real
+ * failure must not be silenced by a failed probe.
  */
 
 import { host, type PluginOs, type PluginRestOptions, type PluginTranslate } from '@hermes/plugin-sdk'
@@ -56,6 +69,28 @@ const TERMINAL_NOTIFY = new Map<string, { titleKey: string; toast: ToastKind }>(
 
 const seenEventIdByBoard = new Map<string, number>()
 const baselinePending = new Set<string>()
+
+/** A card in one of these states is finished: a failure event still sitting in
+ *  a replayed frame is history, not news (the work may already have landed). */
+const FINISHED_STATUSES = new Set(['done', 'archived', 'cancelled', 'canceled'])
+
+/** Statuses the dispatcher will never re-claim. `dispatch_once` claims only the
+ *  ready and review lanes; its reclaim phase only rescues `running`, and a
+ *  failure trip parks the card at `blocked` (kanban_db: "a trip flips the task
+ *  to blocked + gave_up"). The only way forward is an explicit unblock. */
+const NO_RETRY_STATUSES = new Set(['blocked'])
+
+/** Kinds whose default title promises an automatic retry — the copy is a claim
+ *  about the card's state, so these must read it before speaking. */
+const RETRY_CLAIMING_KINDS = new Set(['crashed', 'gave_up', 'timed_out'])
+
+/** Dead-card title per retry-claiming kind. One shared body (`notify.deadBody`)
+ *  because the remedy — unblock it — is the same for all three. */
+const DEAD_TITLE_KEY: Record<string, string> = {
+  crashed: 'notify.crashedBlockedTitle',
+  gave_up: 'notify.gaveUpBlockedTitle',
+  timed_out: 'notify.timedOutBlockedTitle'
+}
 
 let rest: Rest | null = null
 let translate: PluginTranslate | null = null
@@ -111,6 +146,37 @@ async function ensureBaseline(slug: string): Promise<void> {
   }
 }
 
+/** Current status of one card, from the detail route the drawer already uses.
+ *  Cached per frame: a burst of events for the same task costs one request.
+ *  `undefined` means "unknown" (the read failed) — callers then keep the
+ *  default copy instead of silencing a genuine failure. */
+async function currentStatus(
+  slug: string,
+  taskId: string,
+  cache: Map<string, string | undefined>
+): Promise<string | undefined> {
+  if (cache.has(taskId)) {
+    return cache.get(taskId)
+  }
+
+  let status: string | undefined
+
+  try {
+    const detail = await rest!<{ task?: { status?: unknown }; status?: unknown }>(
+      `/tasks/${encodeURIComponent(taskId)}?board=${encodeURIComponent(slug)}`
+    )
+
+    const raw = detail?.task?.status ?? detail?.status
+    status = typeof raw === 'string' ? raw.trim().toLowerCase() : undefined
+  } catch {
+    status = undefined
+  }
+
+  cache.set(taskId, status)
+
+  return status
+}
+
 function trimmed(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
 }
@@ -142,9 +208,14 @@ function rawErrorFor(kind: string, ev: CompletionEvent): string {
   return kind === 'gave_up' ? trimmed(ev.payload?.error) : ''
 }
 
-function notifyOne(kind: string, spec: { titleKey: string; toast: ToastKind }, ev: CompletionEvent): void {
+function notifyOne(
+  kind: string,
+  spec: { titleKey: string; toast: ToastKind },
+  ev: CompletionEvent,
+  dead = false
+): void {
   const taskId = (ev.task_id ?? '').trim()
-  const body = bodyFor(kind, ev)
+  const body = dead ? t('notify.deadBody') : bodyFor(kind, ev)
 
   const artifacts =
     kind === 'completed' && Array.isArray(ev.payload?.artifacts)
@@ -161,7 +232,8 @@ function notifyOne(kind: string, spec: { titleKey: string; toast: ToastKind }, e
         : ''
 
   const detail = [taskId, artifactText, rawErrorFor(kind, ev)].filter(Boolean).join(' · ')
-  const title = t(spec.titleKey)
+  const titleKey = dead ? (DEAD_TITLE_KEY[kind] ?? spec.titleKey) : spec.titleKey
+  const title = t(titleKey)
   const message = body || taskId || title
   host.notify({
     kind: spec.toast,
@@ -198,6 +270,7 @@ export async function onKanbanEventsFrame(slug: string, events?: CompletionEvent
 
   let fired = false
   let cursor = seen
+  const statusByTask = new Map<string, string | undefined>()
 
   for (const ev of events) {
     if (typeof ev.id !== 'number' || ev.id <= cursor) {
@@ -206,15 +279,29 @@ export async function onKanbanEventsFrame(slug: string, events?: CompletionEvent
 
     cursor = ev.id
     seenEventIdByBoard.set(slug, cursor)
-    const spec = TERMINAL_NOTIFY.get(ev.kind ?? '')
+    const kind = ev.kind ?? ''
+    const spec = TERMINAL_NOTIFY.get(kind)
 
-    if (spec) {
-      try {
-        notifyOne(ev.kind!, spec, ev)
-        fired = true
-      } catch {
-        /* swallowed */
-      }
+    if (!spec) {
+      continue
+    }
+
+    const taskId = (ev.task_id ?? '').trim()
+
+    const status =
+      taskId && RETRY_CLAIMING_KINDS.has(kind) ? await currentStatus(slug, taskId, statusByTask) : undefined
+
+    // Finished work: the cursor replays history after a restart, so an old
+    // failure event says nothing about the card now. Announce nothing.
+    if (status !== undefined && FINISHED_STATUSES.has(status)) {
+      continue
+    }
+
+    try {
+      notifyOne(kind, spec, ev, status !== undefined && NO_RETRY_STATUSES.has(status))
+      fired = true
+    } catch {
+      /* swallowed */
     }
   }
 
