@@ -13,19 +13,31 @@ Listens on port 8066 (started by the primary @era MattermostAdapter) and serves:
       * Native Mattermost PostActionIntegration button handler (in-place message updates)
   - Background Kanban Transition Watcher:
       * Posts real-time completion (done) and blocker (blocked) alerts to #ops-kanban
+
+Authentication:
+  The listener binds 0.0.0.0 and its handlers read and WRITE ``kanban.db``, so it authenticates
+  every request before any handler runs (``_require_shared_secret``). The credential is the shared
+  value of ``MATTERMOST_SLASH_SECRET``, read through the profile secret scope, and it reaches the
+  server inside the registered webhook URLs (``?secret=...``) — for slash commands because
+  ``sync_hermes_slash_commands`` registers that URL, and for interactive actions because every
+  button's integration URL is built by ``_actions_url()``. Mattermost's own per-command token, sent
+  back in the ``token`` form field, is accepted as well, so a command whose Token field holds the
+  same value keeps working. No credential, or the wrong one, is refused with 401 and no board or
+  Hindsight access at all.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
-import os
 import secrets
 import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
@@ -54,9 +66,17 @@ _HINDSIGHT_URL = "http://127.0.0.1:9999"
 _ERATURE_URL = "http://127.0.0.1:8001"
 _MATTERMOST_URL = "http://127.0.0.1:8065"
 _DASHBOARD_URL = "http://127.0.0.1:9119"
-_ACTIONS_URL = "http://host.docker.internal:8066/actions"
+_ACTIONS_BASE_URL = "http://host.docker.internal:8066/actions"
+_SLASH_BASE_URL = "http://host.docker.internal:8066/slash"
 _SAGE_BOT_USER_ID = "25tpgzieehavl4vbztuevv0o3a"
 _OPS_KANBAN_CHANNEL_ID = "s163cokyfpywxpm4djzy5artqc"
+
+# The shared credential Mattermost must present on every :8066 request. It travels inside the
+# webhook URLs we register, and Mattermost also echoes it back as the command's ``token`` form
+# field when the command's Token is set to the same value.
+_SLASH_SECRET_ENV = "MATTERMOST_SLASH_SECRET"
+_SLASH_SECRET_HEADER = "X-Hermes-Slash-Secret"
+_FORM_CONTENT_TYPES = ("application/x-www-form-urlencoded", "multipart/form-data")
 
 _VALID_ASSIGNEES = {
     "era": "default",
@@ -94,6 +114,110 @@ def _mattermost_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"} if token else {}
 
 
+def _slash_secret() -> str:
+    """The shared credential every ``:8066`` request must present.
+
+    Read through ``get_scoped_secret`` — never ``os.environ`` — so a multiplexed gateway cannot
+    borrow the launch profile's value. Empty means this listener is unconfigured, and an
+    unconfigured listener refuses every request.
+    """
+    return str(get_scoped_secret(_SLASH_SECRET_ENV, "") or "").strip()
+
+
+def _with_secret(base_url: str) -> str:
+    """``base_url`` carrying the shared secret, which Mattermost echoes straight back to us."""
+    secret = _slash_secret()
+    if not secret:
+        return base_url
+    joiner = "&" if "?" in base_url else "?"
+    return f"{base_url}{joiner}secret={quote(secret, safe='')}"
+
+
+def _actions_url() -> str:
+    """Integration URL for interactive message buttons (every one of them carries the secret)."""
+    return _with_secret(_ACTIONS_BASE_URL)
+
+
+def _slash_webhook_url() -> str:
+    """Request URL registered on every Hermes Mattermost slash command (carries the secret)."""
+    return _with_secret(_SLASH_BASE_URL)
+
+
+def _header_credential(request: web.Request) -> str:
+    """The secret from our own header, or from an ``Authorization`` header's token value.
+
+    Mattermost sends a custom command's registered token in ``Authorization: Token <token>``
+    (``app.DoCommandRequest``), so a command whose Token is set to the same value authenticates
+    without any URL edit at all.
+    """
+    direct = str(request.headers.get(_SLASH_SECRET_HEADER) or "").strip()
+    if direct:
+        return direct
+    scheme, _, value = str(request.headers.get("Authorization") or "").strip().partition(" ")
+    if value.strip() and scheme.lower() in ("bearer", "token"):
+        return value.strip()
+    return ""
+
+
+async def _presented_credential(request: web.Request) -> str:
+    """Every way a caller can present the secret, cheapest first.
+
+    A ``method: P`` command posts a form and carries the secret in the registered URL; a
+    ``method: G`` command carries Mattermost's command token in the query string; a button click
+    posts JSON to the URL baked into the attachment. Reading the form here is safe — aiohttp
+    caches it on the request, so the handler parses the body exactly once.
+    """
+    header = _header_credential(request)
+    if header:
+        return header
+    query = str(request.query.get("secret") or "").strip()
+    if not query and request.method == "GET":
+        query = str(request.query.get("token") or "").strip()
+    if query:
+        return query
+    if request.method == "POST" and request.content_type in _FORM_CONTENT_TYPES:
+        try:
+            form = await request.post()
+        except (ValueError, aiohttp.ClientError, UnicodeDecodeError):
+            return ""  # unparseable body: no credential, and not worth a 500 to the caller
+        return str(form.get("secret") or form.get("token") or "").strip()
+    return ""
+
+
+def _secret_matches(presented: str, expected: str) -> bool:
+    """Constant-time compare. An unconfigured listener (no expected value) matches nothing."""
+    if not presented or not expected:
+        return False
+    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+
+
+@web.middleware
+async def _require_shared_secret(request: web.Request, handler: Any) -> web.StreamResponse:
+    """Refuse any ``:8066`` request that cannot prove it comes from the Mattermost server.
+
+    This runs before every handler, so an unauthenticated caller can never read the board, insert
+    or archive a card, or reach Hindsight. The credential is never logged.
+    """
+    expected = _slash_secret()
+    presented = await _presented_credential(request)
+    if _secret_matches(presented, expected):
+        return await handler(request)
+    if not expected:
+        logger.error(
+            "Mattermost slash: refusing %s %s — %s is not set in this profile's secret scope",
+            request.method, request.path, _SLASH_SECRET_ENV,
+        )
+    else:
+        logger.warning(
+            "Mattermost slash: refused unauthenticated %s %s from %s",
+            request.method, request.path, request.remote or "unknown",
+        )
+    return web.Response(
+        status=401,
+        text="Unauthorized: a valid Mattermost integration secret is required.\n",
+    )
+
+
 def _kanban_action_attachments(active_filter: str = "") -> list[dict[str, Any]]:
     return [
         {
@@ -104,35 +228,35 @@ def _kanban_action_attachments(active_filter: str = "") -> list[dict[str, Any]]:
                     "name": "▶️ Ready Queue",
                     "type": "button",
                     "style": "primary" if active_filter == "ready" else "default",
-                    "integration": {"url": _ACTIONS_URL, "context": {"op": "kanban_view", "filter": "ready"}},
+                    "integration": {"url": _actions_url(), "context": {"op": "kanban_view", "filter": "ready"}},
                 },
                 {
                     "id": "btnkanbanrunning",
                     "name": "🟢 Running",
                     "type": "button",
                     "style": "primary" if active_filter == "running" else "default",
-                    "integration": {"url": _ACTIONS_URL, "context": {"op": "kanban_view", "filter": "running"}},
+                    "integration": {"url": _actions_url(), "context": {"op": "kanban_view", "filter": "running"}},
                 },
                 {
                     "id": "btnkanbanblocked",
                     "name": "🔴 Blocked",
                     "type": "button",
                     "style": "danger" if active_filter == "blocked" else "default",
-                    "integration": {"url": _ACTIONS_URL, "context": {"op": "kanban_view", "filter": "blocked"}},
+                    "integration": {"url": _actions_url(), "context": {"op": "kanban_view", "filter": "blocked"}},
                 },
                 {
                     "id": "btnkanbanretry",
                     "name": "🔄 Retry Blocked",
                     "type": "button",
                     "style": "success",
-                    "integration": {"url": _ACTIONS_URL, "context": {"op": "kanban_retry_blocked"}},
+                    "integration": {"url": _actions_url(), "context": {"op": "kanban_retry_blocked"}},
                 },
                 {
                     "id": "btnkanbanstats",
                     "name": "📊 Board Stats",
                     "type": "button",
                     "style": "primary" if active_filter == "stats" else "default",
-                    "integration": {"url": _ACTIONS_URL, "context": {"op": "kanban_view", "filter": "stats"}},
+                    "integration": {"url": _actions_url(), "context": {"op": "kanban_view", "filter": "stats"}},
                 },
             ],
         }
@@ -322,14 +446,14 @@ def _dispatch_card(raw_text: str, user_name: str) -> tuple[str, list[dict[str, A
                     "name": "▶️ View Ready Queue",
                     "type": "button",
                     "style": "primary",
-                    "integration": {"url": _ACTIONS_URL, "context": {"op": "kanban_view", "filter": "ready"}},
+                    "integration": {"url": _actions_url(), "context": {"op": "kanban_view", "filter": "ready"}},
                 },
                 {
                     "id": "btndispatchcancel",
                     "name": f"🗑️ Archive {card_id}",
                     "type": "button",
                     "style": "danger",
-                    "integration": {"url": _ACTIONS_URL, "context": {"op": "kanban_cancel_card", "card_id": card_id}},
+                    "integration": {"url": _actions_url(), "context": {"op": "kanban_cancel_card", "card_id": card_id}},
                 },
             ],
         }
@@ -393,14 +517,14 @@ async def _handle_health(session: aiohttp.ClientSession) -> tuple[str, list[dict
                     "name": "🔄 Refresh Telemetry",
                     "type": "button",
                     "style": "primary",
-                    "integration": {"url": _ACTIONS_URL, "context": {"op": "health_refresh"}},
+                    "integration": {"url": _actions_url(), "context": {"op": "health_refresh"}},
                 },
                 {
                     "id": "btnhealthkanban",
                     "name": "⚡ Open Kanban Board",
                     "type": "button",
                     "style": "default",
-                    "integration": {"url": _ACTIONS_URL, "context": {"op": "kanban_view", "filter": "active"}},
+                    "integration": {"url": _actions_url(), "context": {"op": "kanban_view", "filter": "active"}},
                 },
             ],
         }
@@ -456,7 +580,7 @@ async def _handle_signal(session: aiohttp.ClientSession, arg: str) -> tuple[str,
                                         "type": "button",
                                         "style": "primary",
                                         "integration": {
-                                            "url": _ACTIONS_URL,
+                                            "url": _actions_url(),
                                             "context": {
                                                 "op": "signal_promote",
                                                 "title": f"[SIGNAL] {top_title}",
@@ -565,7 +689,6 @@ async def _handle_brief(session: aiohttp.ClientSession) -> tuple[str, list[dict[
     return _query_kanban("")
 
 
-_SLASH_WEBHOOK_URL = "http://host.docker.internal:8066/slash"
 _CHANNEL_TYPE_MAP = {"D": "dm", "G": "group", "P": "group", "O": "channel"}
 _CHANNEL_INFO_CACHE: dict[str, dict[str, Any]] = {}
 
@@ -892,13 +1015,26 @@ async def _dispatch_hermes_command(
 
 
 async def sync_hermes_slash_commands(session: aiohttp.ClientSession) -> int:
-    """Ensure all Hermes session/gateway slash commands are registered on the Mattermost team."""
+    """Ensure all Hermes session/gateway slash commands are registered on the Mattermost team.
+
+    Every registration carries the shared secret in its request URL: the listener refuses anything
+    else, so a URL registered without it would leave the command dead. Without a configured secret
+    nothing is written at all — overwriting a working registration with one the listener must
+    refuse would only trade a working command for a confusing 401.
+    """
     await asyncio.sleep(2)
     headers = _mattermost_headers()
     if not headers:
         return 0
+    if not _slash_secret():
+        logger.error(
+            "Mattermost: %s is not set — the :8066 listener refuses every request, so the slash "
+            "command menu is left as registered", _SLASH_SECRET_ENV,
+        )
+        return 0
+    webhook_url = _slash_webhook_url()
     try:
-        team_id = os.environ.get("MATTERMOST_TEAM_ID", "").strip()
+        team_id = str(get_scoped_secret("MATTERMOST_TEAM_ID", "") or "").strip()
         if not team_id:
             async with session.get(
                 f"{_MATTERMOST_URL}/api/v4/teams",
@@ -937,7 +1073,7 @@ async def sync_hermes_slash_commands(session: aiohttp.ClientSession) -> int:
                 "team_id": team_id,
                 "trigger": t_low,
                 "method": "P",
-                "url": _SLASH_WEBHOOK_URL,
+                "url": webhook_url,
                 "display_name": disp_name,
                 "description": desc[:128],
                 "auto_complete": True,
@@ -955,7 +1091,7 @@ async def sync_hermes_slash_commands(session: aiohttp.ClientSession) -> int:
                         registered_or_updated += 1
             else:
                 if (
-                    existing.get("url") != _SLASH_WEBHOOK_URL
+                    existing.get("url") != webhook_url
                     or not existing.get("auto_complete")
                     or existing.get("auto_complete_desc") != desc[:128]
                     or existing.get("auto_complete_hint") != hint[:128]
@@ -1173,7 +1309,7 @@ async def _kanban_event_watcher(app: web.Application) -> None:
                                             "type": "button",
                                             "style": "success",
                                             "integration": {
-                                                "url": _ACTIONS_URL,
+                                                "url": _actions_url(),
                                                 "context": {"op": "kanban_retry_blocked", "card_id": cid_str},
                                             },
                                         }
@@ -1189,10 +1325,23 @@ async def _kanban_event_watcher(app: web.Application) -> None:
             logger.debug("Kanban event watcher tick error: %s", exc)
 
 
+def _build_app(session: aiohttp.ClientSession) -> web.Application:
+    """The authenticated ``:8066`` application: one middleware in front of two routes.
+
+    Split out of ``start_slash_server`` so a test can drive the real middleware and the real
+    handlers without binding a port or starting the watcher.
+    """
+    app = web.Application(middlewares=[_require_shared_secret])
+    app["http_session"] = session
+    app.router.add_post("/slash", _slash_handler)
+    app.router.add_get("/slash", _slash_handler)
+    app.router.add_post("/actions", _actions_handler)
+    return app
+
+
 async def start_slash_server(port: int = 8066) -> web.AppRunner | None:
     try:
-        app = web.Application()
-        app["http_session"] = aiohttp.ClientSession()
+        app = _build_app(aiohttp.ClientSession())
         app["watcher_task"] = asyncio.create_task(_kanban_event_watcher(app))
         app["sync_task"] = asyncio.create_task(sync_hermes_slash_commands(app["http_session"]))
 
@@ -1204,14 +1353,19 @@ async def start_slash_server(port: int = 8066) -> web.AppRunner | None:
             await app_obj["http_session"].close()
 
         app.on_cleanup.append(_cleanup)
-        app.router.add_post("/slash", _slash_handler)
-        app.router.add_get("/slash", _slash_handler)
-        app.router.add_post("/actions", _actions_handler)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         site = web.TCPSite(runner, "0.0.0.0", port)
         await site.start()
-        logger.info("Mattermost native slash & actions server listening on 0.0.0.0:%d (/slash, /actions)", port)
+        if not _slash_secret():
+            logger.error(
+                "Mattermost slash server on :%d has no %s in this profile's secret scope — every "
+                "request will be refused with 401 until it is configured", port, _SLASH_SECRET_ENV,
+            )
+        logger.info(
+            "Mattermost native slash & actions server listening on 0.0.0.0:%d (/slash, /actions; "
+            "shared-secret auth %s)", port, "ON" if _slash_secret() else "NOT CONFIGURED",
+        )
         return runner
     except Exception as exc:  # health: allow BLE001 -- a failed bind must not take the transport down
         logger.warning("Could not start Mattermost slash server on :%d: %s", port, exc, exc_info=True)

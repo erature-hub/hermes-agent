@@ -271,6 +271,7 @@ custom slash command and every button press to one webhook, so exactly one adapt
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MATTERMOST_SLASH_SERVER_OWNER` | `era` | Bot username whose adapter owns the listener. Set it blank to disable the server. |
+| `MATTERMOST_SLASH_SECRET` | *(unset)* | Shared credential every `:8066` request must present. **Required** — without it the listener refuses every request with `401`. Read from the profile secret scope (`.env`), never from a raw environment lookup. |
 
 The port is fixed at `8066` (`_SLASH_SERVER_PORT` in the adapter) because the Mattermost slash-command
 and interactive-action registrations point at it.
@@ -280,10 +281,44 @@ Point Mattermost at it under **System Console → Integrations → Slash Command
 `http://<gateway-host>:8066/actions`). The listener also runs a background watcher that posts
 task-board transitions to the channel named in `slash_server.py`.
 
+### Authenticating the listener
+
+The listener binds `0.0.0.0` and its commands read **and write** the kanban board (`/dispatch`
+inserts a card, a button press can re-queue or archive one) and query Hindsight, so it authenticates
+**every** request before any handler runs. A request that cannot present the secret gets `401` and
+touches nothing — no board read, no card write, no Hindsight call.
+
+The credential reaches the server inside the registered URLs, so a correctly configured Mattermost
+needs no extra work: `sync_hermes_slash_commands` registers every command with
+`.../slash?secret=<MATTERMOST_SLASH_SECRET>`, and every button's integration URL is built as
+`.../actions?secret=<MATTERMOST_SLASH_SECRET>`. Three fields must therefore agree, and only the first
+is set by hand:
+
+| Mattermost field | Must match |
+|------------------|-----------|
+| `MATTERMOST_SLASH_SECRET` in the gateway profile's `.env` | the value both URLs carry |
+| Slash command **Request URL** (auto-registered) | `http://<gateway-host>:8066/slash?secret=<MATTERMOST_SLASH_SECRET>` |
+| Interactive action **URL** (baked into each message, auto-built) | `http://<gateway-host>:8066/actions?secret=<MATTERMOST_SLASH_SECRET>` |
+
+A command registered by hand in the System Console has a second option: paste the same value into the
+command's **Token** field instead of the URL. Mattermost sends that token back in the `token` form
+field, which the listener accepts as the credential (so `MATTERMOST_SLASH_SECRET` must be exactly 26
+characters of `[a-z0-9]` for that path — the shape Mattermost's Token field requires). Generate one
+with `python -c "import secrets,string;print(''.join(secrets.choice(string.ascii_lowercase+string.digits) for _ in range(26)))"`.
+
+For a probe or a monitor, `curl` can send the secret as a header instead of editing a URL:
+`curl -H "X-Hermes-Slash-Secret: $MATTERMOST_SLASH_SECRET" 'http://127.0.0.1:8066/slash?text=/health'`
+(an `Authorization: Bearer <secret>` header works too).
+
+Rotating the secret is `MATTERMOST_SLASH_SECRET` in `.env` + a gateway restart: the listener starts
+refusing the old value immediately, and the command-menu sync re-registers every URL with the new one.
+
 :::warning
-The listener binds `0.0.0.0` and does not authenticate the caller itself — it trusts the
-Mattermost server that reaches it. Keep `:8066` off the public internet and restrict it at the
-network layer.
+The secret is stored in Mattermost in plaintext (in the command's request URL, exactly as the command
+token is), so treat it as a credential: anyone who can administer integrations on the team can read
+it. Keep `:8066` off the public internet and restrict it at the network layer as well — authentication
+is now enforced in the listener, but a port that only the Mattermost host can reach has no second
+chance to be probed.
 :::
 
 ## Peer thread context

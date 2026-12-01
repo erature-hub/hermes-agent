@@ -7,14 +7,20 @@ S3 ``disconnect`` cleans the runner up and drops the adapter from the live-adapt
 S4 ``replace`` (plugin hot reload) cleans the previous runner up before installing the new one.
 S5 The handler tables route every built-in command and button op, and a failing one answers instead
    of returning a 500 to the Mattermost webhook.
+S6 Every request is authenticated with the shared integration secret before any handler runs, so a
+   caller that cannot present it neither reads nor writes the board. The secret reaches the server
+   inside the registered webhook URLs, and Mattermost's own command token is accepted as well.
 """
 import importlib.util
 import json
+import sqlite3
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.config import PlatformConfig
 from plugins.platforms.mattermost import adapter as adapter_module
@@ -270,3 +276,317 @@ async def test_a_malformed_button_body_still_shows_the_board(slash_server, monke
     response = await slash_server._actions_handler(_FakeRequest(body=ValueError("not json")))
 
     assert _payload(response) == {"update": {"message": "BOARD:"}}
+
+
+# ---------------------------------------------------------------------------
+# Contract S6 — every :8066 request is authenticated before any handler runs
+# ---------------------------------------------------------------------------
+
+# 26 chars of [a-z0-9]: the shape Mattermost's own command Token field requires, so the same
+# value can be pasted into a hand-registered command and come back as the form's ``token``.
+_SECRET = "".join(("slash", "integration", "seam")) + "0" * 6
+
+
+def _fake_secrets(secret: str, token: str = "mattermost-bot-token"):
+    """A ``get_scoped_secret`` stand-in: profile scope answered from the test, not the host."""
+
+    def _scoped(name, default=None, **_kwargs):
+        if name == "MATTERMOST_SLASH_SECRET":
+            return secret
+        if name == "MATTERMOST_TOKEN":
+            return token
+        return default
+
+    return _scoped
+
+
+@pytest.fixture(name="shared_secret")
+def shared_secret_fixture(slash_server, monkeypatch):
+    """Configure the listener with a known secret the way the profile secret scope would."""
+    monkeypatch.setattr(slash_server, "get_scoped_secret", _fake_secrets(_SECRET))
+    return _SECRET
+
+
+class _NullSession:
+    """Stands in for the aiohttp client session: no board or Hindsight path uses it here."""
+
+    closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@asynccontextmanager
+async def _served(module):
+    """Run the real application (middleware included) on a real loopback socket."""
+    client = TestClient(TestServer(module._build_app(_NullSession())))
+    await client.start_server()
+    try:
+        yield client
+    finally:
+        await client.close()
+
+
+def _board(tmp_path, cards=()):
+    """A ``kanban.db`` with just the columns these handlers touch."""
+    db = tmp_path / "kanban.db"
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, body TEXT, assignee TEXT, "
+            "status TEXT, priority INTEGER, created_by TEXT, created_at INTEGER, "
+            "consecutive_failures INTEGER DEFAULT 0, claim_lock TEXT, claim_expires INTEGER, "
+            "worker_pid INTEGER, last_failure_error TEXT)"
+        )
+        for card_id, title, status, assignee in cards:
+            conn.execute(
+                "INSERT INTO tasks (id, title, status, assignee, priority, created_at) "
+                "VALUES (?, ?, ?, ?, 2, 0)",
+                (card_id, title, status, assignee),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return db
+
+
+def _rows(db):
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        return conn.execute("SELECT id, status FROM tasks ORDER BY id").fetchall()
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_every_route_refuses_a_request_that_cannot_present_the_secret(
+        slash_server, shared_secret, tmp_path, monkeypatch):
+    """Contract: S6 — the refusal is the middleware's, so it covers every route and method."""
+    monkeypatch.setattr(slash_server, "_KANBAN_DB", _board(tmp_path))
+
+    async with _served(slash_server) as client:
+        # Read each body before the next request: one pooled connection serves all three.
+        answered = []
+        for request in (
+            lambda: client.get("/slash", params={"text": "/health"}),
+            lambda: client.post("/slash", data={"command": "/kanban", "text": ""}),
+            lambda: client.post("/actions", json={"context": {"op": "kanban_view"}}),
+        ):
+            response = await request()
+            answered.append((response.status, (await response.text()).lower()))
+
+    assert [status for status, _body in answered] == [401, 401, 401]
+    for _status, body in answered:
+        assert "secret" in body
+
+
+@pytest.mark.asyncio
+async def test_a_refused_dispatch_never_touches_the_board(
+        slash_server, shared_secret, tmp_path, monkeypatch):
+    """Contract: S6 — the write path is behind the gate, not merely reported as failed."""
+    db = _board(tmp_path)
+    monkeypatch.setattr(slash_server, "_KANBAN_DB", db)
+
+    async with _served(slash_server) as client:
+        response = await client.post(
+            "/slash",
+            data={"command": "/dispatch", "text": "@cypher high Break the listener", "user_name": "mallory"},
+        )
+
+    assert response.status == 401
+    assert _rows(db) == []
+
+
+@pytest.mark.asyncio
+async def test_a_refused_click_cannot_archive_a_card(slash_server, shared_secret, tmp_path, monkeypatch):
+    """Contract: S6 — /actions is the other write path, and it is gated the same way."""
+    db = _board(tmp_path, cards=[("t_c0ffee", "Keep me", "ready", "cypher")])
+    monkeypatch.setattr(slash_server, "_KANBAN_DB", db)
+
+    async with _served(slash_server) as client:
+        response = await client.post(
+            "/actions", json={"context": {"op": "kanban_cancel_card", "card_id": "t_c0ffee"}},
+        )
+
+    assert response.status == 401
+    assert _rows(db) == [("t_c0ffee", "ready")]
+
+
+@pytest.mark.asyncio
+async def test_a_valid_secret_still_dispatches_a_card(slash_server, shared_secret, tmp_path, monkeypatch):
+    """Contract: S6 — the gate does not break a correctly configured Mattermost."""
+    db = _board(tmp_path)
+    monkeypatch.setattr(slash_server, "_KANBAN_DB", db)
+
+    async with _served(slash_server) as client:
+        response = await client.post(
+            "/slash",
+            params={"secret": shared_secret},
+            data={"command": "/dispatch", "text": "@cypher high Harden the slash listener",
+                  "user_name": "alice"},
+        )
+        status, body = response.status, await response.json()
+
+    assert status == 200
+    assert body["response_type"] == "in_channel"
+    assert "Dispatched Kanban Card" in body["text"]
+    assert [row[1] for row in _rows(db)] == ["ready"]
+
+
+@pytest.mark.asyncio
+async def test_a_wrong_secret_is_refused_like_no_secret_at_all(
+        slash_server, shared_secret, tmp_path, monkeypatch):
+    """Contract: S6 — a near-miss is not a credential."""
+    db = _board(tmp_path)
+    monkeypatch.setattr(slash_server, "_KANBAN_DB", db)
+
+    async with _served(slash_server) as client:
+        response = await client.post(
+            "/slash",
+            params={"secret": shared_secret[:-1]},
+            data={"command": "/dispatch", "text": "@cypher high Get in", "user_name": "mallory"},
+        )
+
+    assert response.status == 401
+    assert _rows(db) == []
+
+
+@pytest.mark.asyncio
+async def test_mattermosts_own_command_token_is_accepted_as_the_credential(
+        slash_server, shared_secret, tmp_path, monkeypatch):
+    """Contract: S6 — a hand-registered command whose Token holds the secret still works.
+
+    Mattermost sends that token back in the form payload, so the operator never has to edit the
+    request URL by hand: the two configuration fields just have to agree.
+    """
+    db = _board(tmp_path)
+    monkeypatch.setattr(slash_server, "_KANBAN_DB", db)
+
+    async with _served(slash_server) as client:
+        response = await client.post(
+            "/slash",
+            data={"command": "/kanban", "text": "", "token": shared_secret, "user_name": "alice"},
+        )
+        status, body = response.status, await response.json()
+
+    assert status == 200
+    assert "Hermes Kanban Board" in body["text"]
+
+
+@pytest.mark.asyncio
+async def test_the_secret_can_also_arrive_in_a_header(slash_server, shared_secret, tmp_path, monkeypatch):
+    """Contract: S6 — an operator probe (curl, a monitor) uses the header, not a URL it must edit."""
+    db = _board(tmp_path)
+    monkeypatch.setattr(slash_server, "_KANBAN_DB", db)
+
+    async with _served(slash_server) as client:
+        response = await client.post(
+            "/slash",
+            headers={"X-Hermes-Slash-Secret": shared_secret},
+            data={"command": "/kanban", "text": ""},
+        )
+
+    assert response.status == 200
+
+
+@pytest.mark.asyncio
+async def test_an_unconfigured_listener_refuses_everything(slash_server, tmp_path, monkeypatch):
+    """Contract: S6 — no secret in the profile scope means no access, never open access."""
+    db = _board(tmp_path)
+    monkeypatch.setattr(slash_server, "_KANBAN_DB", db)
+    monkeypatch.setattr(slash_server, "get_scoped_secret", _fake_secrets(""))
+
+    async with _served(slash_server) as client:
+        response = await client.post(
+            "/slash",
+            headers={"X-Hermes-Slash-Secret": _SECRET},
+            data={"command": "/dispatch", "text": "@cypher high Anything at all", "user_name": "mallory"},
+        )
+
+    assert response.status == 401
+    assert _rows(db) == []
+
+
+def test_the_registered_urls_and_every_button_carry_the_secret(slash_server, shared_secret):
+    """Contract: S6 — the credential reaches the server through what we register, not by hand."""
+    assert slash_server._slash_webhook_url().endswith(f"/slash?secret={_SECRET}")
+    buttons = slash_server._kanban_action_attachments("ready")[0]["actions"]
+    assert buttons, "the board renders no buttons to check"
+    assert all(action["integration"]["url"].endswith(f"/actions?secret={_SECRET}") for action in buttons)
+
+
+class _FakeResponse:
+    """A response context manager good enough for ``async with session.get(...)``."""
+
+    def __init__(self, status: int = 200, payload=None, headers=None):
+        self.status = status
+        self._payload = payload
+        self.headers = headers or {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+    async def json(self):
+        return self._payload
+
+    async def read(self):
+        return b""
+
+
+def _fake_sync_session(commands):
+    """A Mattermost stand-in that records what the sync would register."""
+    calls = SimpleNamespace(gets=[], posts=[], puts=[])
+
+    def _get(url, **kwargs):
+        calls.gets.append(url)
+        if url.endswith("/api/v4/teams"):
+            return _FakeResponse(200, [{"id": "team1"}])
+        if url.endswith("/api/v4/commands"):
+            return _FakeResponse(200, commands)
+        raise AssertionError(f"unexpected GET {url}")
+
+    def _post(url, **kwargs):
+        calls.posts.append((url, kwargs.get("json") or {}))
+        return _FakeResponse(201, {})
+
+    def _put(url, **kwargs):
+        calls.puts.append((url, kwargs.get("json") or {}))
+        return _FakeResponse(200, {})
+
+    return SimpleNamespace(get=_get, post=_post, put=_put), calls
+
+
+@pytest.fixture(name="no_sync_delay")
+def no_sync_delay_fixture(slash_server, monkeypatch):
+    """The command-menu sync waits two seconds for the gateway to settle; tests do not."""
+
+    async def _sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(slash_server, "asyncio", SimpleNamespace(sleep=_sleep))
+
+
+@pytest.mark.asyncio
+async def test_the_sync_registers_a_secret_bearing_url(slash_server, shared_secret, no_sync_delay):
+    """Contract: S6 — a command registered without the secret would be dead on arrival."""
+    session, calls = _fake_sync_session(commands=[])
+
+    registered = await slash_server.sync_hermes_slash_commands(session)
+
+    assert registered > 0
+    assert calls.posts, "the sync registered nothing"
+    assert {payload["url"] for _url, payload in calls.posts} == {slash_server._slash_webhook_url()}
+
+
+@pytest.mark.asyncio
+async def test_the_sync_writes_nothing_when_no_secret_is_configured(
+        slash_server, no_sync_delay, monkeypatch):
+    """Contract: S6 — without a secret the listener is dark, so do not overwrite a live registration."""
+    monkeypatch.setattr(slash_server, "get_scoped_secret", _fake_secrets(""))
+    session, calls = _fake_sync_session(commands=[])
+
+    assert await slash_server.sync_hermes_slash_commands(session) == 0
+    assert calls.gets == [] and calls.posts == [] and calls.puts == []
