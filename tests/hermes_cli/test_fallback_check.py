@@ -292,3 +292,59 @@ def test_a_judging_error_fails_the_entry_not_the_command(monkeypatch):
                         lambda response: (_ for _ in ()).throw(TypeError("odd body")))
     result = fc.check_entry_live({"provider": "local-oai", "model": "m"}, _ready())
     assert result.inference_ready is False and result.status.startswith("live_") and result.latency_ms is not None
+
+
+def _completion_paying_a_preamble(model, prompt_tokens=26871, completion_tokens=50):
+    """The antigravity bridge's shape: a six-word probe billed ~27k prompt tokens."""
+    body = {"id": "c1", "object": "chat.completion", "created": 0, "model": model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                      "total_tokens": prompt_tokens + completion_tokens}}
+    return httpx.Response(200, json=body)
+
+
+def test_live_probe_reports_the_prompt_token_preamble(monkeypatch):
+    """A usable-looking entry must still show what every request costs behind a large preamble."""
+    from agent import fallback_probe_store as store
+
+    _route_to(monkeypatch, _openai_client(lambda request: _completion_paying_a_preamble("m"), []))
+    entry = {"provider": "local-oai", "model": "m"}
+    result = fc.check_entry_live(entry, _ready())
+    assert (result.status, result.prompt_tokens, result.completion_tokens) == ("ready", 26871, 50)
+    assert result.preamble_tokens == 26871 - fc._probe_prompt_token_estimate()
+    # The sample the activation latency budget reads is persisted from the same probe.
+    health = store.entry_health(entry)
+    assert health and health["prompt_tokens"] == 26871 and health["p95_ms"] == result.latency_ms
+
+
+def test_live_probe_reads_usage_from_a_gateway_envelope(monkeypatch):
+    body = {"success": True, "data": {
+        "id": "c1", "object": "chat.completion", "created": 0, "model": "m",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+        "usage": {"input_tokens": 9001, "output_tokens": 4}}}
+    _route_to(monkeypatch, _openai_client(lambda request: httpx.Response(200, json=body), []))
+    result = fc.check_entry_live({"provider": "local-oai", "model": "m"}, _ready())
+    assert (result.status, result.prompt_tokens) == ("ready", 9001)
+
+
+def test_a_failed_probe_stores_no_latency_sample(monkeypatch):
+    """A failure's wall time measures a timeout, not the provider — folding it into p95 would let
+    one outage skip an otherwise fast fallback later."""
+    from agent import fallback_probe_store as store
+
+    _route_to(monkeypatch, _openai_client(lambda request: httpx.Response(
+        401, json={"error": {"message": "denied", "type": "authentication_error"}}), []))
+    entry = {"provider": "local-oai", "model": "m"}
+    assert fc.check_entry_live(entry, _ready()).status == "live_auth"
+    assert store.entry_health(entry) is None
+
+
+def test_table_flags_a_large_preamble(capsys):
+    result = _ready()
+    result.inference_ready, result.latency_ms = True, 18423
+    result.prompt_tokens, result.completion_tokens = 26871, 50
+    result.preamble_tokens = 26864
+    fc._print_table([result], live=True)
+    out = capsys.readouterr().out
+    assert "26,871" in out and "26,864" in out and "preamble" in out
+
