@@ -4,6 +4,12 @@ Static mode resolves each entry with the switch's own kwargs; ``--live`` sends o
 client the swap builds. The live request never goes through ``call_llm``: its recovery ladder would
 retry or answer from another provider and hide the dead entry. Exit status is 1 when any entry is
 not ready, so cron and CI can gate on it. User-facing contract: docs ``fallback-providers.md``.
+
+A live probe also reports WHAT the answer cost: its latency and the prompt tokens the provider
+billed for a six-word prompt. A bridge or agent harness that prepends a large preamble answers
+every request behind it, so latency alone can look survivable while the fallback is unusable — and
+the cost is invisible until the outage that needs it. Samples are persisted by
+``agent/fallback_probe_store.py``, which the activation latency budget reads.
 """
 
 from __future__ import annotations
@@ -12,6 +18,7 @@ import dataclasses
 import functools
 import json
 import logging
+import math
 import re
 import time
 from datetime import UTC, datetime
@@ -24,6 +31,10 @@ logger = logging.getLogger(__name__)
 _LIVE_MAX_TOKENS = 512
 _LIVE_TIMEOUT_S = 30.0
 _LIVE_PROMPT = [{"role": "user", "content": "Reply with exactly: OK"}]
+# Prompt tokens above this for the six-word probe mean the provider (or the agent harness behind
+# its bridge) prepends a preamble to every request. Reported, never fatal: readiness is unchanged,
+# because a heavy provider still answers — it is the operator who must not rely on it as a rescue.
+_PREAMBLE_WARN_TOKENS = 4000
 _NOT_PROBED = frozenset({"auto", "moa"})
 # Router meta-models (``openrouter/auto``, ``[<model>]@preset/<slug>``) answer under the model they
 # picked, so the reported id proves nothing.
@@ -54,6 +65,11 @@ class EntryCheck:
     auth_ready: bool = False
     inference_ready: Optional[bool] = None
     latency_ms: Optional[int] = None
+    # What a MINIMAL probe prompt cost. ``preamble_tokens`` is the part above the probe's own text:
+    # a provider harness that prepends context pays it on every request.
+    prompt_tokens: Optional[int] = None
+    completion_tokens: Optional[int] = None
+    preamble_tokens: Optional[int] = None
     model_returned: str = ""
     error_class: str = ""
     error: str = ""
@@ -176,6 +192,54 @@ def check_entry_static(entry: dict[str, Any]) -> EntryCheck:
     return result
 
 
+def _probe_prompt_token_estimate() -> int:
+    """Rough token count of ``_LIVE_PROMPT`` (~4 chars/token), used only to attribute the overhead.
+
+    Exact tokenization is provider-specific and not worth a second request; the number this
+    subtracts is single-digit, while the preamble it exposes is measured exactly by the provider.
+    """
+    return max(1, math.ceil(len(str(_LIVE_PROMPT[0]["content"])) / 4))
+
+
+def _usage_tokens(raw: Any) -> tuple[Optional[int], Optional[int]]:
+    """``(prompt, completion)`` tokens the provider reported, across chat and Responses shapes."""
+    from agent.auxiliary_client import _field
+
+    for layer in (raw, _field(raw, "data")):  # a gateway may wrap the answer in ``{"data": ...}``
+        usage = _field(layer, "usage")
+        if usage is None:
+            continue
+        values = []
+        for names in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")):
+            found = next((v for v in (_field(usage, name) for name in names)
+                          if isinstance(v, int) and not isinstance(v, bool)), None)
+            values.append(found)
+        if any(v is not None for v in values):
+            return values[0], values[1]
+    return None, None
+
+
+def _record_usage(result: EntryCheck, raw: Any) -> None:
+    """Attach the probe's token cost to ``result``; never changes its verdict."""
+    prompt, completion = _usage_tokens(raw)
+    result.prompt_tokens, result.completion_tokens = prompt, completion
+    if prompt is not None:
+        result.preamble_tokens = max(0, prompt - _probe_prompt_token_estimate())
+
+
+def _persist_probe(entry: dict[str, Any], result: EntryCheck) -> None:
+    """Store the sample the activation latency budget reads.
+
+    Only an ANSWERED probe is stored: a failure's wall time measures a timeout or a refusal, and
+    folding it into p95 would let one outage skip a provider that is otherwise fast enough.
+    """
+    if not result.inference_ready or result.latency_ms is None:
+        return
+    from agent.fallback_probe_store import record_probe
+    record_probe(entry, latency_ms=result.latency_ms, prompt_tokens=result.prompt_tokens,
+                 completion_tokens=result.completion_tokens)
+
+
 def check_entry_live(entry: dict[str, Any], result: EntryCheck) -> EntryCheck:
     """Send one minimal completion for ``entry`` (already statically ready) and record the verdict."""
     from agent.auxiliary_client import _build_call_kwargs, _create_with_progress_once, _elapsed_ms, _provider_requires_stream
@@ -206,6 +270,8 @@ def check_entry_live(entry: dict[str, Any], result: EntryCheck) -> EntryCheck:
         # Inside the boundary: an error envelope without an error object raises and is classified
         # here, and nothing in an odd body can fail the whole command.
         _judge_answer(result, raw, model, client, secrets)
+        _record_usage(result, raw)
+        _persist_probe(entry, result)
     except Exception as exc:  # health: allow BLE001 -- the probe reports every provider failure as its verdict
         if started is not None and result.latency_ms is None:  # none for an entry that sent no request
             result.latency_ms = _elapsed_ms(started)
@@ -296,14 +362,18 @@ def _print_table(results: list[EntryCheck], *, live: bool) -> None:
         return "—" if value is None else "ok" if value else "FAIL"
 
     print()
-    print(f"  {'#':<3}{'Provider / model':<44}{'Config':<8}{'Auth':<8}{'Live':<8}{'Latency':<10}Status")
+    print(f"  {'#':<3}{'Provider / model':<40}{'Config':<8}{'Auth':<8}{'Live':<8}{'Latency':<10}{'Prompt':<10}Status")
     for index, r in enumerate(results, 1):
         latency = f"{r.latency_ms} ms" if r.latency_ms is not None else "—"
+        prompt = f"{r.prompt_tokens:,}" if r.prompt_tokens is not None else "—"
         label = f"{r.provider} / {r.model}"
-        print(f"  {index:<3}{label[:43]:<44}{mark(r.configured):<8}{mark(r.auth_ready if r.configured else None):<8}"
-              f"{mark(r.inference_ready):<8}{latency:<10}{r.status}")
+        print(f"  {index:<3}{label[:39]:<40}{mark(r.configured):<8}{mark(r.auth_ready if r.configured else None):<8}"
+              f"{mark(r.inference_ready):<8}{latency:<10}{prompt:<10}{r.status}")
         if r.error:
             print(f"     {r.error}")
+        if r.preamble_tokens is not None and r.preamble_tokens >= _PREAMBLE_WARN_TOKENS:
+            print(f"     ⚠ ~{r.preamble_tokens:,} prompt tokens are the provider's own preamble, paid on every "
+                  f"request; a slow entry turns a fallback into a slower primary failure.")
     print()
     if not live:
         print("  Static check only (no inference request sent). Use --live to send one minimal request per entry.")
