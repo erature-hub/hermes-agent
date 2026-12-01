@@ -198,11 +198,13 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         file=sys.stderr,
     )
 
-    # Health telemetry: warn when every tick finds ready work but spawns
-    # nothing (broken profile, PATH drift, missing venv, credential loss) —
-    # the per-task breaker auto-blocks quietly, so the operator needs a signal.
-    HEALTH_WINDOW = 6  # ticks (default 30s at interval=5)
-    health_state = {"bad_ticks": 0, "last_warn_at": 0}
+    # Health telemetry: the same monitor the embedded gateway dispatcher uses,
+    # so both surfaces agree on what saturation looks like. A held concurrency
+    # budget is reported once per episode (backpressure); only a zero-spawn
+    # streak with budget AVAILABLE is a fault and keeps the "dispatcher stuck"
+    # wording. The per-task breaker auto-blocks quietly, so the fault line stays.
+    from hermes_cli.kanban_dispatch_health import DispatcherHealthMonitor, level_word
+    health = DispatcherHealthMonitor()
 
     def _ready_queue_nonempty() -> bool:
         """Is there a ready+assigned+unclaimed task the dispatcher would spawn for?
@@ -215,25 +217,16 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
 
     def _on_tick(res):
         ready_pending = bool(res.skipped_unassigned) or _ready_queue_nonempty()
-        if ready_pending and not res.spawned:
-            health_state["bad_ticks"] += 1
-        else:
-            health_state["bad_ticks"] = 0
-        # Warn once per HEALTH_WINDOW bad ticks, at most every 5 minutes.
-        if health_state["bad_ticks"] >= HEALTH_WINDOW:
-            now = int(time.time())
-            if now - health_state["last_warn_at"] >= 300:
-                held = kbd.describe_suppression([res])
-                held = f" Last tick held back: {held}." if held else ""
-                print(
-                    f"[{_fmt_ts(now)}] WARN dispatcher stuck: ready queue non-empty for "
-                    f"{health_state['bad_ticks']} consecutive ticks but 0 workers spawned "
-                    f"successfully.{held} Check profile health (venv, PATH, credentials) and `hermes "
-                    f"kanban list --status ready` / `hermes kanban list --status blocked` for "
-                    f"recent spawn_failed tasks.",
-                    file=sys.stderr, flush=True,
-                )
-                health_state["last_warn_at"] = now
+        notice = health.observe(
+            results=[res],
+            ready_pending=ready_pending,
+            any_spawned=bool(res.spawned),
+        )
+        if notice is not None:
+            print(
+                f"[{_fmt_ts(int(time.time()))}] {level_word(notice.level)} {notice.message}",
+                file=sys.stderr, flush=True,
+            )
         if not verbose:
             return
         did_work = (
