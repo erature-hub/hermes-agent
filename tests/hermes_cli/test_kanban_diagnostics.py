@@ -34,6 +34,20 @@ def kanban_home(tmp_path, monkeypatch):
     return home
 
 
+@pytest.fixture
+def live_lanes(monkeypatch):
+    """Every assignee names a profile this host can spawn (the pool case)."""
+    monkeypatch.setattr(kb, "assignee_lane_state", lambda _name: kb.LANE_LIVE)
+
+
+@pytest.fixture
+def dead_lanes(monkeypatch):
+    """Every assignee names something this host has no profile for, and the
+    live lanes are known — the shape of the 23-hour incident."""
+    monkeypatch.setattr(kb, "assignee_lane_state", lambda _name: kb.LANE_UNKNOWN)
+    monkeypatch.setattr(kb, "live_profile_names", lambda: ["cypher", "default"])
+
+
 def _task(**overrides):
     base = {
         "id": "t_demo00",
@@ -129,11 +143,12 @@ def test_stuck_in_blocked_fires_past_threshold():
 # ---------------------------------------------------------------------------
 
 
-def test_engine_works_on_sqlite_row_objects(kanban_home):
+def test_engine_works_on_sqlite_row_objects(kanban_home, live_lanes):
     """Regression: the rule functions must handle sqlite3.Row (which
     supports mapping access but not attribute access and isn't a dict)
     as well as dataclass Task / plain dict. The API layer passes Row
-    objects directly.
+    objects directly. ``live_lanes`` keeps the lane rules quiet: this test is
+    about Row handling, not about whether the host has a profile named "w".
     """
     conn = kbc.connect()
     try:
@@ -174,15 +189,18 @@ def test_engine_works_on_sqlite_row_objects(kanban_home):
 # ---------------------------------------------------------------------------
 # stranded_in_ready
 #
-# Surfaces ready tasks that nobody has claimed within the threshold.
-# Identity-agnostic by design: catches typo'd assignees, deleted profiles,
-# down external worker pools, and misconfigured dispatchers in one rule.
+# Surfaces ready tasks that nobody has claimed. Splits on WHY: a lane this host
+# has no profile for can never run (reported at once, naming the assignee and
+# the live profiles), a live lane with nothing claiming it is a stalled pool
+# (age-escalating), and an unresolvable host keeps the older generic advice.
 # ---------------------------------------------------------------------------
 
 
-def test_stranded_in_ready_fires_when_age_exceeds_threshold():
+def test_stranded_in_ready_fires_when_age_exceeds_threshold(live_lanes):
     """Default threshold = 30 min. A ready task promoted 45 min ago
-    with no claim should fire as a warning."""
+    with no claim on a LIVE lane should fire as a warning: the lane exists,
+    so this is a stalled/saturated pool, not a naming mistake.
+    """
     now = 100_000
     task = _task(status="ready", assignee="demo", claim_lock=None)
     # 45 min = 2700s, threshold = 1800s.
@@ -193,6 +211,40 @@ def test_stranded_in_ready_fires_when_age_exceeds_threshold():
     assert stranded[0].severity == "warning"
     assert stranded[0].data["age_seconds"] == 45 * 60
     assert stranded[0].data["assignee"] == "demo"
+    assert stranded[0].data["cause"] == "pool"
+
+
+def test_stranded_in_ready_names_a_dead_lane_without_waiting(dead_lanes):
+    """A card on a lane this host has no profile for can never be dispatched,
+    so it must say WHY immediately (not after the 30-min threshold) and name
+    both the assignee and the live profiles — the operator's 23-hour card was
+    told only "misspelled, deleted, or pool down", three wrong guesses.
+    """
+    now = 100_000
+    task = _task(id="t_era", status="ready", assignee="era", claim_lock=None)
+    events = [_event("created", ts=now - 60)]
+    diags = kd.compute_task_diagnostics(task, events, [], now=now)
+    stranded = [d for d in diags if d.kind == "stranded_in_ready"]
+    assert len(stranded) == 1
+    diag = stranded[0]
+    assert diag.data["cause"] == "no_profile"
+    assert diag.severity == "error"
+    assert "'era'" in diag.title
+    assert "'era'" in diag.detail
+    assert "cypher" in diag.detail  # the live-profile list, not a guess
+    assert any(a.kind == "reassign" and a.suggested for a in diag.actions)
+
+
+def test_stranded_in_ready_does_not_blame_a_pool_when_the_lane_is_dead(dead_lanes):
+    """The specific cause replaces the guess. "Its worker pool is down" is a
+    lie about a lane that cannot exist; the panel must not print it."""
+    now = 100_000
+    task = _task(status="ready", assignee="era", claim_lock=None)
+    events = [_event("created", ts=now - 45 * 60)]
+    diag = next(d for d in kd.compute_task_diagnostics(task, events, [], now=now)
+                if d.kind == "stranded_in_ready")
+    assert "misspelled" not in diag.detail
+    assert "worker pool for this lane is down" not in diag.detail
 
 
 

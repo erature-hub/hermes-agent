@@ -2145,12 +2145,7 @@ def _dispatch_lane_task(
         # and not one row per foreign home per tick on a shared board (#101015).
         if not dry_run:
             with _kb.write_txn(conn):
-                last = conn.execute(
-                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
-                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
-                if (last is None or last["kind"] != "skipped_nonspawnable"
-                        or last["payload"] != _kb._json_or_null({"assignee": assignee})):
-                    _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
+                _kb.record_nonspawnable_skip(conn, task_id, assignee)
         return False
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
@@ -2414,6 +2409,35 @@ def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
 # The dispatch lock has been released here. Fire the tick observer strictly OUTSIDE the single-writer
 # critical section (#56066 sweeper finding / #64231 disposition): a slow subscriber must never extend the
 # lock hold and stall a sibling dispatcher's tick.
+def _note_unschedulable_assignees(conn, ready_rows, *, dry_run: bool) -> None:
+    """Record ready cards whose assignee no worker on this host can ever claim.
+
+    Separate from the lane loop on purpose: that loop runs only when the tick
+    HAS spawn budget, so a saturated fleet never evaluates an assignee at all.
+    Measured 2026-11-28 -- with the fleet at 6/6 a card sat READY for 23 h on an
+    assignee with no profile, and the card panel could only offer the generic
+    "misspelled / deleted / pool down" guess. One event per card, the same
+    write-once rule the lane loop uses (:func:`kanban_db.record_nonspawnable_skip`).
+
+    The predicate is the LANE resolver (``assignee_lane_state``), not
+    ``_profile_exists_fn()``: the latter is allowlist-gated by
+    ``kanban.dispatch_profiles``, so it answers "may THIS home claim it", and a
+    card held back by that policy already has its own evidence when budget
+    exists. Writing "no profile by this name exists on this host" for a profile
+    that does exist but is not allowlisted here would be a lie in the payload.
+    A host that cannot read its profiles root answers ``unverified``, and
+    nothing is recorded.
+    """
+    if dry_run:
+        return
+    for row in ready_rows:
+        assignee = row["assignee"]
+        if not assignee or _kb.assignee_lane_state(assignee) != _kb.LANE_UNKNOWN:
+            continue
+        with _kb.write_txn(conn):
+            _kb.record_nonspawnable_skip(conn, row["id"], assignee)
+
+
 def _dispatch_once_locked(
     conn: sqlite3.Connection,
     *,
@@ -2439,16 +2463,24 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    ready_rows = _lane_rows(conn, "ready")
+    # A ready card on an assignee this host cannot spawn is not a capacity
+    # problem, and the lane loop below is only reached when the tick HAS spawn
+    # budget. On a saturated fleet the tick returns before that loop, so a
+    # permanently-dead card waits with only the generic stranded_in_ready
+    # diagnostic -- measured: 23 h on an assignee with no profile, at 6/6.
+    _note_unschedulable_assignees(conn, ready_rows, dry_run=dry_run)
+
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
     if not may_spawn:
         return result
-
-    ready_rows = _lane_rows(conn, "ready")
     # The JEV pacer may reorder these rows and cap how many this tick spawns.
     # It can only narrow: the cap is the tighter of the two budgets, and a
-    # missing or stale advisory leaves both untouched.
+    # missing or stale advisory leaves both untouched. ``ready_rows`` was read
+    # before the budget gate (the non-spawnable sweep needs every ready card,
+    # budget or not), so the pacer only re-narrows the list here.
     ready_rows, spawn_budget = _kpb.apply_pacing_advice(
         ready_rows, spawn_budget, board=board,
     )

@@ -680,11 +680,26 @@ def _rule_block_unblock_cycling(task, events, runs, now, cfg) -> list[Diagnostic
 
 
 def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
-    """Assigned, unclaimed, ``ready`` for >= cfg["stranded_threshold_seconds"]
-    (default 30 min). Deliberately age-based and identity-agnostic so it
-    catches typo'd assignees, deleted profiles, and down external worker
-    pools alike without a registry to curate. Unassigned tasks are excluded —
-    the dispatcher's ``skipped_unassigned`` already covers them."""
+    """Assigned, unclaimed, ``ready`` with nothing claiming it — split by WHY.
+
+    Two causes that call for opposite actions, told apart by the lane itself
+    (:func:`kanban_db.assignee_lane_state`), plus the honest "cannot tell":
+
+    - ``no_profile`` — this host has no profile by that name, so
+      ``hermes -p <assignee>`` can never start and no tick can ever claim the
+      card. An ``error`` at once (age is irrelevant: waiting longer cannot
+      help), naming the assignee and the live profiles, with a reassign action.
+    - ``pool`` — the lane exists but nothing is polling it: a stalled, down or
+      saturated worker pool. Age-based severity, as before.
+    - ``unverified`` — profiles cannot be resolved here, so the old generic
+      advice stands; we do not guess.
+
+    Measured 2026-11-28: a card sat ready for 23 h on an assignee that was not a
+    profile, and this rule blamed "misspelled, deleted, or pool down" — three
+    guesses, none of which was the truth, when the one fact that mattered (no
+    such profile) was answerable locally. Unassigned tasks stay excluded: the
+    dispatcher's ``skipped_unassigned`` covers them.
+    """
     threshold_seconds = float(cfg.get("stranded_threshold_seconds", 30 * 60))
     if _task_field(task, "status") != "ready":
         return []
@@ -705,10 +720,40 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
         return []
 
     age_seconds = now - last_ready_ts
+    age_str = f"{age_seconds / 3600:.1f}h" if age_seconds >= 3600 else f"{int(age_seconds / 60)}m"
+    task_id = str(_task_field(task, "id") or "")
+
+    from hermes_cli import kanban_db as kb
+
+    lane = kb.assignee_lane_state(assignee)
+    if lane == kb.LANE_UNKNOWN:
+        live = kb.live_profile_names()
+        profiles_line = ", ".join(live) or "(none discovered on this host)"
+        return [Diagnostic(
+            kind="stranded_in_ready", severity="error",
+            title=f"Assignee {assignee!r} is not a profile on this host",
+            detail=f"No dispatcher-spawned worker can ever start for this card: there is no profile "
+                   f"named {assignee!r} on this host, so `hermes -p {assignee}` cannot run and no tick "
+                   f"can claim it. If this lane is meant to be served by an external worker pool "
+                   f"polling the board, that pool is down; otherwise the assignee is not a lane at "
+                   f"all and the card can never run. Live profiles: {profiles_line}. Reassigning is "
+                   f"the recovery path — `hermes kanban reassign` is not subject to the desktop's "
+                   f"session scope check, so it works on a card whose view fails.",
+            actions=[
+                DiagnosticAction(kind="reassign", label="Reassign to a live profile",
+                                 payload={"current_assignee": assignee, "live_profiles": live},
+                                 suggested=True),
+                _cli_hint("Reassign from the CLI", f"hermes kanban reassign {task_id} <profile>"),
+            ],
+            first_seen_at=last_ready_ts, last_seen_at=last_ready_ts, count=1,
+            data={"ready_since": last_ready_ts, "age_seconds": int(age_seconds),
+                  "assignee": assignee, "threshold_seconds": int(threshold_seconds),
+                  "cause": "no_profile", "live_profiles": live},
+        )]
+
     if age_seconds < threshold_seconds:
         return []
 
-    age_str = f"{age_seconds / 3600:.1f}h" if age_seconds >= 3600 else f"{int(age_seconds / 60)}m"
     # Escalate with age: <2x threshold warning, 2x-6x error, >6x critical.
     if age_seconds >= threshold_seconds * 6:
         severity = "critical"
@@ -716,6 +761,19 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
         severity = "error"
     else:
         severity = "warning"
+
+    if lane == kb.LANE_LIVE:
+        cause = "pool"
+        detail = (f"Ready for {age_str} but nothing has claimed it. Assignee {assignee!r} is a live "
+                  f"profile on this host, so this is that lane's worker pool — stopped, saturated, "
+                  f"or its dispatcher off — not a naming mistake. Check that lane's workers are "
+                  f"running and that `hermes kanban status` shows spawn budget left.")
+    else:
+        cause = "unverified"
+        detail = (f"Ready for {age_str} but nothing has claimed it. Common causes: assignee "
+                  f"{assignee!r} is misspelled, the profile was deleted, or the external worker "
+                  f"pool for this lane is down. Confirm the assignee is correct and that a worker "
+                  f"is actually polling for it.")
 
     actions = [
         DiagnosticAction(kind="reassign", label="Reassign to a different worker",
@@ -725,14 +783,12 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     return [Diagnostic(
         kind="stranded_in_ready", severity=severity,
         title=f"Ready for {age_str} with no worker",
-        detail=f"This task has been ready for {age_str} but nothing has claimed it. Common causes: "
-               f"assignee {assignee!r} is misspelled, the profile was deleted, or the external worker "
-               f"pool for this lane is down. Confirm the assignee is correct and that a worker is "
-               f"actually polling for it.",
+        detail=detail,
         actions=actions,
         first_seen_at=last_ready_ts, last_seen_at=last_ready_ts, count=1,
         data={"ready_since": last_ready_ts, "age_seconds": int(age_seconds),
-              "assignee": assignee, "threshold_seconds": int(threshold_seconds)},
+              "assignee": assignee, "threshold_seconds": int(threshold_seconds),
+              "cause": cause},
     )]
 
 
