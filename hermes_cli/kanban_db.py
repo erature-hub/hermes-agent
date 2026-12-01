@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from hermes_cli.kanban_db_priority import priority_int as _priority_int
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from toolsets import get_toolset_names
 from utils import unlink_files_older_than
@@ -1285,7 +1286,7 @@ def create_task(
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        task_id, title.strip(), body, assignee, task_status, priority,
+                        task_id, title.strip(), body, assignee, task_status, _priority_int(priority),
                         created_by, now, workspace_kind, workspace_path,
                         branch_name, project_id, tenant, idempotency_key,
                         _opt_int(max_runtime_seconds),
@@ -3114,17 +3115,16 @@ def edit_task(
     metadata: Optional[dict] = None, board: Optional[str] = None,
 ) -> bool:
     """Edit task fields, optionally backfilling a completed task's result."""
-    changed_fields = [
-        field for field, value in (("title", title), ("body", body), ("priority", priority))
-        if value is not None
-    ]
+    _fields = (("title", title), ("body", body),
+               ("priority", None if priority is None else _priority_int(priority)))
+    changed_fields = [field for field, value in _fields if value is not None]
     with write_txn(conn):
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
             return False
         assignments = []
         params = []
-        for field, value in (("title", title), ("body", body), ("priority", priority)):
+        for field, value in _fields:
             if value is not None:
                 assignments.append(f"{field} = ?")
                 params.append(value)
@@ -3139,7 +3139,7 @@ def edit_task(
             (*params, task_id),
         )
         if priority is not None:
-            _append_event(conn, task_id, "reprioritized", {"priority": priority})
+            _append_event(conn, task_id, "reprioritized", {"priority": _priority_int(priority)})
         if result is None:
             non_priority_fields = [field for field in changed_fields if field != "priority"]
             if non_priority_fields:
