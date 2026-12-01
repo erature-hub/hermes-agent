@@ -2081,3 +2081,109 @@ def test_archive_non_running_task_does_not_attempt_termination(kanban_home):
             (t,),
         ).fetchone()
         assert row is None
+
+
+# ---------------------------------------------------------------------------
+# Stale-claim locality: the WORKER decides, not the lock shape (t_e95da4fb)
+#
+# Measured 2026-11-22 (skill ``anvil-m4-proof`` §11). ``release_stale_claims``
+# gated its "live worker -> extend" branch on ``host_local`` read from the lock
+# PREFIX, so a name-shaped lock (``cypher``) or a NULL one never satisfied it:
+# the sweep reclaimed a card whose worker was demonstrably alive, then let a
+# duplicate worker spawn beside it. Separately ``_record_reclaim`` merged the
+# termination report LAST, so its ``host_local: False`` — returned whenever
+# ``worker_pid`` is NULL — overwrote the sweep's correct value in the event.
+# ---------------------------------------------------------------------------
+
+
+def _claim_with_expired_lease(conn, *, lock, pid=None):
+    """A running card whose lease expired an hour ago, with an optional worker pid."""
+    t = kb.create_task(conn, title=f"stale {lock!r}", assignee="a")
+    kb.claim_task(conn, t, claimer=lock or kb._claimer_id())
+    # worker_started_at NULL = a legacy row: a live pid number is enough to be ours.
+    conn.execute(
+        "UPDATE tasks SET claim_lock = ?, claim_expires = ?, worker_pid = ?, "
+        "worker_started_at = NULL WHERE id = ?",
+        (lock, int(time.time()) - 3600, pid, t),
+    )
+    return t
+
+
+@pytest.mark.parametrize("lock", ["cypher", None], ids=["name-shaped", "null-lock"])
+def test_stale_claim_extend_is_decided_by_the_worker_not_the_lock(
+    kanban_home, monkeypatch, lock,
+):
+    """Every LOCAL lock shape extends a live worker's claim instead of reclaiming it."""
+    import hermes_cli.kanban_db as _kb
+
+    with kbc.connect() as conn:
+        t = _claim_with_expired_lease(conn, lock=lock, pid=4242)
+        before = conn.execute(
+            "SELECT claim_expires FROM tasks WHERE id = ?", (t,),
+        ).fetchone()[0]
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: True)
+
+        assert kb.release_stale_claims(conn, signal_fn=lambda _p, _s: None) == 0
+
+        row = conn.execute(
+            "SELECT status, claim_expires, claim_lock FROM tasks WHERE id = ?", (t,),
+        ).fetchone()
+        assert row["status"] == "running"
+        assert row["claim_expires"] > before, "a live worker's lease was not extended"
+        assert row["claim_lock"] == lock
+        kinds = [e.kind for e in kb.list_events(conn, t)]
+        assert "claim_extended" in kinds
+        assert "reclaimed" not in kinds
+
+
+def test_stale_claim_foreign_host_lock_is_not_extended(kanban_home, monkeypatch):
+    """A FOREIGN host's lock is the one exempt shape: its pid is not ours to verify.
+
+    ``worker_pid`` on a foreign-host claim names a process on another machine,
+    so reading it from here would only ever match a random local process. That
+    shape keeps the release path; every locally-claimable shape above extends.
+    """
+    import hermes_cli.kanban_db as _kb
+
+    with kbc.connect() as conn:
+        t = _claim_with_expired_lease(conn, lock="otherhost:9999", pid=4242)
+        monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: True)
+
+        assert kb.release_stale_claims(conn, signal_fn=lambda _p, _s: None) == 1
+
+        row = conn.execute(
+            "SELECT status, claim_lock FROM tasks WHERE id = ?", (t,),
+        ).fetchone()
+        assert row["status"] == "ready"
+        assert row["claim_lock"] is None
+        payload = json.loads(conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'reclaimed'", (t,),
+        ).fetchone()[0])
+        assert payload["host_local"] is False
+
+
+def test_reclaim_event_reports_the_locks_locality_when_no_pid_was_bound(kanban_home):
+    """The termination report must not overwrite the sweep's ``host_local``.
+
+    ``_terminate_reclaimed_worker`` answers ``host_local: False`` whenever it
+    has no pid to manage (and for a non-host lock). ``_record_reclaim`` merged
+    that report LAST, so 8 of 14 measured reclaim events on the probe board
+    reported ``host_local: false`` for a HOST-LOCAL lock — every one with
+    ``worker_pid: null``. The event describes the LOCK, not the kill attempt.
+    """
+    import hermes_cli.kanban_db as _kb
+
+    with kbc.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        t = _claim_with_expired_lease(conn, lock=f"{host}:worker", pid=None)
+
+        assert kb.release_stale_claims(conn, signal_fn=lambda _p, _s: None) == 1
+
+        payload = json.loads(conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'reclaimed'", (t,),
+        ).fetchone()[0])
+        assert payload["worker_pid"] is None
+        assert payload["host_local"] is True, "the LOCK is this host's"
+        # The termination report's own fields still ride along.
+        assert payload["terminated"] is False
+        assert payload["stale_lock"] == f"{host}:worker"

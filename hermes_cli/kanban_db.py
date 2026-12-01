@@ -2346,11 +2346,15 @@ def release_stale_claims(
     with ``consecutive_failures`` stuck at 0, so the breaker never trips.
     ``reclaim_task`` (operator path) deliberately resets the counter instead.
 
-    A host-local worker that is still alive gets its claim *extended* instead
+    A worker that is still alive gets its claim *extended* instead
     (a slow model can sit longer than the TTL inside one tool-free call, so no
     heartbeat) — unless ``last_heartbeat_at`` is older than
     ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS`` (wedged; ``_touch_activity``
-    keeps any genuinely active worker fresh). Safe to call often.
+    keeps any genuinely active worker fresh). Locality is decided from the
+    WORKER, not the LOCK: a name-shaped lock (``cypher``) or a NULL one carries
+    no host segment, yet its ``worker_pid`` is still this host's to check, so it
+    extends too. Only a FOREIGN host's lock names a pid we cannot verify from
+    here. Safe to call often.
 
     Reclaiming a live worker mid-flight produces the spawn- then-immediately-reclaim loop seen on slow
     models that spend longer than ``DEFAULT_CLAIM_TTL_SECONDS`` inside a single tool-free LLM call (#23025):
@@ -2378,13 +2382,24 @@ def release_stale_claims(
     for row in stale:
         if owner_reclaim_blocked(conn, row["id"]):
             continue
-        host_local = (row["claim_lock"] or "").startswith(host_prefix)
+        lock = row["claim_lock"]
+        host_local = (lock or "").startswith(host_prefix)
+        # Locality of the WORKER is not the locality of the LOCK. A host lock
+        # names its host, but a name-shaped lock (``cypher``) or a NULL lock
+        # carries no host segment at all — and its ``worker_pid`` is still THIS
+        # host's to check, because the name-claim path runs here. Only a
+        # FOREIGN host's lock (``otherhost:9999``) names a pid that lives on
+        # another machine, so that is the single shape whose pid must not be
+        # trusted from here. Gating the extend branch on the lock prefix
+        # reclaimed cards whose worker was demonstrably alive, then let a
+        # duplicate worker spawn beside it.
+        worker_local = host_local or ":" not in (lock or "")
         hb = _to_epoch(row["last_heartbeat_at"])
         # Backstop: a heartbeat older than the max-stale threshold means no
         # observable progress — reclaim even if the PID is alive (logic loop).
         heartbeat_stale = hb is not None and (now - hb) > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
         started_at = _row_get(row, "worker_started_at")
-        if (host_local and row["worker_pid"] and _worker_alive(row["worker_pid"], started_at)
+        if (worker_local and row["worker_pid"] and _worker_alive(row["worker_pid"], started_at)
                 and not heartbeat_stale):
             _extend_live_stale_claim(conn, row, now)
             continue
@@ -2453,20 +2468,30 @@ def release_stale_claims(
 def _record_reclaim(
     conn: sqlite3.Connection, task_id: str, termination: dict, *, error: str, payload: dict,
 ) -> Optional[int]:
-    """Close the active run as ``reclaimed`` and emit the ``reclaimed`` event
-    (payload merged with the termination report). Caller holds the txn."""
+    """Close the active run as ``reclaimed`` and emit the ``reclaimed`` event.
+
+    The caller's ``payload`` is computed from the ROW; the termination report
+    describes what could be done to the pid. They overlap on ``host_local``,
+    and the termination report gets it WRONG for a worker it never signalled —
+    a NULL or non-host ``claim_lock`` short-circuits ``_terminate_reclaimed_worker``
+    to ``host_local: False`` even when the LOCK is this host's. So the
+    row-derived facts are merged LAST and win; a caller that passes no
+    overlapping key (``reclaim_task``) still inherits the termination fields.
+    """
     run_id = _end_run(
         conn, task_id, outcome="reclaimed", status="reclaimed", error=error, metadata=termination,
     )
-    payload.update(termination)
-    _append_event(conn, task_id, "reclaimed", payload, run_id=run_id)
+    merged = dict(termination)
+    merged.update(payload)
+    _append_event(conn, task_id, "reclaimed", merged, run_id=run_id)
     return run_id
 
 
 def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: int) -> None:
-    """TTL-expired claim whose host-local worker is alive: extend instead of
-    reclaiming (``claim_extended`` event). CAS on the same expired lock so a
-    concurrent reclaimer wins cleanly."""
+    """TTL-expired claim whose live worker is still ours: extend instead of
+    reclaiming (``claim_extended`` event). CAS on the same expired lock — a
+    NULL lock included (``claim_lock IS NULL``) — so a concurrent reclaimer
+    wins cleanly."""
     new_expires = now + _resolve_claim_ttl_seconds()
     with write_txn(conn):
         cur = conn.execute(
