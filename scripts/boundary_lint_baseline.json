@@ -183,6 +183,8 @@
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.inventory.build_models_payload": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.inventory.load_picker_context": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban._check_dispatcher_presence": 1,
+    "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_assignee_guard.assignee_advisory": 1,
+    "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_assignee_guard.assignee_refusal": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_db": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_db.KANBAN_ATTACHMENT_MAX_BYTES": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_db._collision_free_path": 1,
