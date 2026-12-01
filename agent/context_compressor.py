@@ -44,6 +44,7 @@ from agent.context_compressor_telemetry import CompressionTelemetryMixin
 from agent.error_classifier import ClassifiedError, FailoverReason, classify_api_error
 from agent.micro_compaction import MicroCompactionMixin
 from agent.prompt_builder import STEER_DISPLAY_KIND
+from agent.conversation_compression_scaffolding import is_user_role_scaffolding
 from agent.model_metadata import (
     CHARS_PER_TOKEN, MINIMUM_CONTEXT_LENGTH, get_model_context_length, estimate_messages_tokens_rough, estimate_tokens_rough,
     strip_opaque_replay_items,
@@ -960,11 +961,17 @@ def _typed_user_text(content: str) -> str:
 
 
 def _build_verbatim_user_section(turns: list[dict[str, Any]]) -> str:
-    """Compacted region's REAL user messages verbatim, newest-first under a char budget (straddler truncated); "" if none."""
+    """Compacted region's REAL user messages verbatim, newest-first under a char budget (straddler truncated); "" if none.
+
+    A delivered machinery turn is not a user message: it is quoted here under a header promising "the
+    user's actual words", so a stale crash notice would come back to the model with the authority of a
+    typed instruction (#t_25b6f181). Rejected by its stamped display kind, then — for a row whose kind a
+    pre-fix compaction dropped — by its shape.
+    """
     collected: list[str] = []
     used = 0
     for msg in reversed(turns):
-        if msg.get("role") != "user":
+        if msg.get("role") != "user" or is_user_role_scaffolding(msg):
             continue
         content = _typed_user_text(_content_text_for_contains(msg.get("content")))
         if _synthetic_user_row(content):
