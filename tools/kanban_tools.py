@@ -890,12 +890,17 @@ def _handle_request_review(args: dict, **kw) -> str:
     reviewer = _redact_opt(args.get("reviewer") or None)
     if reviewer:
         from hermes_cli.profiles import list_profile_names, profile_exists
+        from hermes_cli.kanban_assignee_guard import display_name_profile
 
         # A non-profile reviewer would park the card in `review` on an assignee
-        # the dispatcher can never spawn (#106163).
+        # the dispatcher can never spawn (#106163) — and a display name is the
+        # shape that produces one (`era` is `default`'s label).
+        alias = display_name_profile(reviewer)
         _check(profile_exists(reviewer),
-               f"reviewer profile {reviewer!r} is not installed. "
-               f"Installed profiles: {', '.join(list_profile_names())}")
+               (f"reviewer {reviewer!r} is the display name of profile {alias!r}, not a "
+                f"profile itself — pass {alias!r}. " if alias else
+                f"reviewer profile {reviewer!r} is not installed. ")
+               + f"Installed profiles: {', '.join(list_profile_names())}")
     with _board(args.get("board")) as (kb, conn):
         _goal_gate("kanban_request_review", kb.get_task(conn, tid), tid, summary)
         try:
@@ -1099,6 +1104,14 @@ def _handle_create(args: dict, **kw) -> str:
     assignee = args.get("assignee")
     _check(assignee, "assignee is required — name the profile that should execute this "
                      "task (the dispatcher will only spawn tasks with an assignee)")
+    # A display name (`era`) is a presentation label, not a lane: the card would be
+    # unpickable by every dispatcher. Refuse it here, at creation, instead of letting
+    # it rot in `ready` behind a skipped_nonspawnable event.
+    from hermes_cli.kanban_assignee_guard import assignee_advisory, assignee_refusal
+
+    assignee_refused = assignee_refusal(str(assignee))
+    _check(not assignee_refused, assignee_refused or "")
+    assignee_warning = assignee_advisory(str(assignee))
     # Workspace sharing is always explicit: omitted fields mean a fresh scratch workspace
     # even for a dispatcher-spawned creator (reusing the parent's path would let a child
     # mutate review evidence or race its checkout). Project identity is the one safe thing
@@ -1151,7 +1164,8 @@ def _handle_create(args: dict, **kw) -> str:
         wait = [e for e in kb.list_events(conn, new_tid) if e.kind == "dependency_wait"]
         gate = {"gated": True, "gated_by": wait[-1].payload["parent"]} if wait else {"gated": False}
         return _ok(task_id=new_tid, **landed, **gate,
-                   subscribed=_maybe_auto_subscribe(conn, new_tid))
+                   subscribed=_maybe_auto_subscribe(conn, new_tid),
+                   **({"assignee_warning": assignee_warning} if assignee_warning else {}))
 
 
 def _live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
