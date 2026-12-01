@@ -27,12 +27,16 @@ from dataclasses import field
 from pathlib import Path
 from typing import Any
 from typing import Callable
-from typing import Iterable
 from typing import Iterator
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 
+from hermes_cli.kanban_dispatch_health import CapacityHold
+from hermes_cli.kanban_dispatch_health import SCOPE_BOARD
+from hermes_cli.kanban_dispatch_health import SCOPE_HOST
+from hermes_cli.kanban_dispatch_health import record_capacity_hold
+from hermes_cli.kanban_dispatch_health import record_profile_capacity_hold
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 
 if TYPE_CHECKING:
@@ -152,39 +156,14 @@ class DispatchResult:
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
+    capacity_hold: Optional[CapacityHold] = None
+    """The concurrency budget that declined this tick, when one did (see
+    ``kanban_dispatch_health``). ``None`` means the budget was available — a
+    zero-spawn tick without a hold is a genuine fault."""
     memory_pressure: Optional[str] = None
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
-
-
-def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
-    """One line naming why the tick(s) held ready work back, or ``""``.
-
-    ``active_pr=1, recent_success=2, rate_limited=1, skipped_locked=1,
-    memory_pressure=critical`` — the respawn-guard reasons counted per task
-    plus the tick-level holds. Feeds the "dispatcher stuck" warnings of the
-    CLI daemon and the embedded gateway dispatcher, which otherwise report a
-    bare zero-spawn count while ``hermes kanban tail`` is the only place the
-    guard reason is written (#111910).
-    """
-    counts: dict[str, int] = {}
-    pressure: Optional[str] = None
-    for res in results:
-        if res is None:
-            continue
-        for _task_id, reason in res.respawn_guarded:
-            counts[reason] = counts.get(reason, 0) + 1
-        if res.rate_limited:
-            counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
-        if res.skipped_locked:
-            counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
-        if res.memory_pressure:
-            pressure = res.memory_pressure
-    parts = [f"{k}={v}" for k, v in sorted(counts.items())]
-    if pressure:
-        parts.append(f"memory_pressure={pressure}")
-    return ", ".join(parts)
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -2309,6 +2288,10 @@ def _tick_spawn_budget(
     by N every tick. ``max_in_progress`` is a HOST-level cap: running workers on
     every other board count against the same budget, else N boards multiply the
     cap by N — exactly the fan-out the memory-derived default exists to prevent.
+
+    A refusal here is backpressure, not a fault, so it stamps
+    ``result.capacity_hold`` (and only when ready work is actually waiting):
+    the health surfaces need to say "at capacity" instead of "stuck".
     """
     # Count already-running tasks so max_spawn enforces concurrency, not a
     # per-tick budget: "running" tasks stay running until the worker makes a terminal
@@ -2321,12 +2304,14 @@ def _tick_spawn_budget(
     # Both ready and review loops consume from the same budget.
     if max_spawn is not None:
         if running_count >= max_spawn:
+            record_capacity_hold(result, conn, running_count, max_spawn, SCOPE_BOARD)
             return False, None
         spawn_budget = max_spawn - running_count
 
     if max_in_progress is not None:
         total_running = running_count + count_running_tasks_other_boards(board)
         if total_running >= max_in_progress:
+            record_capacity_hold(result, conn, total_running, max_in_progress, SCOPE_HOST)
             return False, None
         remaining = max_in_progress - total_running
         if spawn_budget is None or spawn_budget > remaining:
@@ -2521,6 +2506,19 @@ def _dispatch_once_locked(
             continue
         if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
             spawned += 1
+    # Zero spawns with a free host budget and a capped assignee is a
+    # per-profile ceiling, not a dispatcher fault — stamp it so the health
+    # surfaces say "at capacity: <profile> N/N" instead of "stuck".
+    host_running = host_limit = None
+    if max_in_progress is not None:
+        host_running = count_running_tasks(conn) + count_running_tasks_other_boards(board)
+        host_limit = max_in_progress
+    record_profile_capacity_hold(
+        result, ready_rows + review_rows,
+        spawned=spawned, per_profile_cap=per_profile_cap,
+        per_profile_running=per_profile_running,
+        host_running=host_running, host_limit=host_limit,
+    )
     return result
 
 
