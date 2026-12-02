@@ -575,6 +575,10 @@ class _StatusRejected(Exception):
 
 _RUNNING_DIRECT_MSG = "Cannot set status to 'running' directly; use the dispatcher/claim path"
 
+# The lanes ``kanban_db.schedule_task`` accepts. A refusal outside them is about
+# the lane, not about the human park, so the refusal text must not blame the park.
+_SCHEDULABLE_STATUSES = frozenset({"todo", "ready", "running", "blocked"})
+
 
 def _drag_to(conn, task_id: str, s: str) -> bool:
     """Drag-drop into ready/todo/triage: blocked/scheduled -> ready re-opens via ``unblock_task``;
@@ -652,7 +656,31 @@ def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_d
     if blockers:
         names = ", ".join(f"{p['title']!r} ({p['id']}, status={p['status']})" for p in blockers)
         raise _conflict(f"Cannot move to 'ready': blocked by parent(s) not done — {names}")
-    raise _conflict(_open_parent_refusal(conn, task_id, s) or f"status transition to {s!r} not valid from current state")
+    raise _conflict(_status_refusal(conn, task_id, s) or f"status transition to {s!r} not valid from current state")
+
+
+def _status_refusal(conn, task_id: str, s: str) -> Optional[str]:
+    """Why the kernel just refused this status, named for the operator, or None.
+
+    A bare "not valid from current state" hides the one action that resolves the
+    refusal. ``done``/``review`` name the open parents; ``scheduled`` names the
+    HUMAN GATE — ``kanban_db.schedule_task`` refuses a live ``needs_input``/
+    ``capability`` park so the time lane cannot launder it into a deferral.
+    """
+    named = _open_parent_refusal(conn, task_id, s)
+    if named:
+        return named
+    if s != "scheduled":
+        return None
+    parked = kanban_db.human_park_kind(conn, task_id)
+    if not parked:
+        return None
+    task = kanban_db.get_task(conn, task_id)
+    if task is None or task.status not in _SCHEDULABLE_STATUSES:
+        # Refused for the LANE, not for the park: the generic text is the truth.
+        return None
+    return (f"cannot move {task_id} to 'scheduled': held for a human ({parked}) — "
+            f"release the gate first, then schedule")
 
 
 def _open_parent_refusal(conn, task_id: str, s: str) -> Optional[str]:
@@ -835,7 +863,7 @@ def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str],
     if payload.status is not None and not payload.archive:
         s = payload.status
         if not _apply_status(conn, tid, s, payload, f"unknown status {s!r}"):
-            entry.update(ok=False, error=_open_parent_refusal(conn, tid, s) or f"transition to {s!r} refused")
+            entry.update(ok=False, error=_status_refusal(conn, tid, s) or f"transition to {s!r} refused")
     if payload.assignee is not None:
         try:
             ok = (kanban_db.reassign_task(conn, tid, payload.assignee or None, reclaim_first=True) if payload.reclaim_first
