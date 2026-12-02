@@ -137,6 +137,17 @@ function eventText(event: KanbanEvent, k: KanbanText): { detail?: string; label:
       return { label: assignee ? k.evtAssignedTo(assignee) : k.evtUnassigned }
     }
 
+    case 'skipped_nonspawnable': {
+      // The dispatcher looked at this card and could never claim it: the
+      // assignee is not a profile on this host (measured: 23 h unclaimed).
+      const live = Array.isArray(p.live_profiles) ? p.live_profiles.join(', ') : ''
+
+      return {
+        detail: live || undefined,
+        label: k.evtSkippedNonspawnable(str('assignee') ?? '?')
+      }
+    }
+
     case 'commented':
       return { label: k.evtCommentBy(str('author') ?? k.someone) }
 
@@ -297,7 +308,15 @@ function Diagnostics({
 
 /** Jira-style inline assignee editor: the meta row IS the control — click the
  *  assignee to reassign (reclaims a running worker first, resets the failure
- *  streak — the explicit human recovery action). */
+ *  streak — the explicit human recovery action).
+ *
+ *  The roster is the host's LIVE lanes, so it is also the authority on whether
+ *  the card's current assignee is a lane at all. A card can carry a name no
+ *  profile answers to (a deleted profile, a hand-written `--allow-unknown-
+ *  assignee` card, an identity mistaken for a lane): it can never be dispatched,
+ *  and the view says so here instead of routing the name to a backend that will
+ *  refuse it (`403 profile_scope_mismatch` from the session grant check).
+ */
 function AssigneeMenu({
   current,
   onReassign
@@ -308,35 +327,54 @@ function AssigneeMenu({
   const k = useKanban()
   const scope = useKanbanScope()
   const { data: roster } = useQuery({ queryKey: profilesKey(scope), queryFn: fetchProfiles, staleTime: 60_000 })
+  const names = (roster?.profiles ?? []).map(profile => profile.name)
+  // Only after the roster actually answered: an in-flight fetch must not brand
+  // every assignee "unknown".
+  const unknown = Boolean(current) && roster !== undefined && !names.includes(current!)
+  const live = names.join(', ')
 
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <button
-          className="-mx-1 inline-flex max-w-full items-center gap-1.5 rounded px-1 py-0.5 text-left transition-colors hover:bg-(--chrome-action-hover)"
-          type="button"
-        >
-          {current ? (
+    <>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            className="-mx-1 inline-flex max-w-full items-center gap-1.5 rounded px-1 py-0.5 text-left transition-colors hover:bg-(--chrome-action-hover)"
+            type="button"
+          >
+            {current ? (
+              <>
+                <Avatar name={current} size="0.875rem" />
+                <span className={cn('truncate', unknown && 'text-destructive')}>{current}</span>
+                {unknown && <Codicon className="shrink-0 text-destructive" name="warning" size="0.7rem" />}
+              </>
+            ) : (
+              <span className="text-(--ui-text-quaternary)">{k.unassigned}</span>
+            )}
+            <Codicon className="shrink-0 text-(--ui-text-quaternary)" name="chevron-down" size="0.65rem" />
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start">
+          {unknown && (
             <>
-              <Avatar name={current} size="0.875rem" />
-              <span className="truncate">{current}</span>
+              <div className="max-w-64 px-2 py-1.5 text-[0.6875rem] leading-snug text-destructive">
+                {k.unknownLaneTip(current!, live)}
+              </div>
+              <DropdownMenuSeparator />
             </>
-          ) : (
-            <span className="text-(--ui-text-quaternary)">{k.unassigned}</span>
           )}
-          <Codicon className="shrink-0 text-(--ui-text-quaternary)" name="chevron-down" size="0.65rem" />
-        </button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="start">
-        {(roster?.profiles ?? []).map(profile => (
-          <DropdownMenuItem key={profile.name} onSelect={() => onReassign(profile.name)}>
-            <Avatar name={profile.name} size="0.875rem" />
-            {profile.name}
-            {profile.name === current && <Codicon className="ml-auto" name="check" size="0.8rem" />}
-          </DropdownMenuItem>
-        ))}
-      </DropdownMenuContent>
-    </DropdownMenu>
+          {names.map(name => (
+            <DropdownMenuItem key={name} onSelect={() => onReassign(name)}>
+              <Avatar name={name} size="0.875rem" />
+              {name}
+              {name === current && <Codicon className="ml-auto" name="check" size="0.8rem" />}
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
+      {unknown && (
+        <p className="mt-1 text-[0.6875rem] leading-snug text-destructive">{k.unknownLaneTip(current!, live)}</p>
+      )}
+    </>
   )
 }
 
