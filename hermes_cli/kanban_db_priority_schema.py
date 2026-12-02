@@ -36,6 +36,14 @@ create/copy/drop/rename shape as ``kanban_db_connect._rebuild_drifted_tables``:
 * the whole rebuild is one ``SAVEPOINT`` (its own transaction in the init
   pass, and composable when a caller already holds one), so an interruption
   cannot leave ``tasks`` half-renamed;
+* foreign key enforcement is switched OFF for the duration (``DROP TABLE``
+  would otherwise fire a child table's ``ON DELETE`` actions — CASCADE empties
+  it, RESTRICT aborts) and back ON afterwards, with
+  ``PRAGMA foreign_key_check`` rejecting only violations the rebuild
+  INTRODUCED;
+* the rename runs under ``legacy_alter_table=ON`` so a VIEW or a trigger on
+  another table that names ``tasks`` cannot fail the reparse in the instant
+  between the drop and the rename;
 * re-running it is a no-op: the CHECK already in the live DDL short-circuits
   before any table write happens (a board born with the CHECK just gets its
   :data:`MIGRATIONS_TABLE` row, once).
@@ -323,6 +331,68 @@ def _dependent_objects(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
     return [(row["type"], row["name"], row["sql"]) for row in rows]
 
 
+def _foreign_key_violations(conn: sqlite3.Connection) -> list[tuple]:
+    """``PRAGMA foreign_key_check`` rows, as plain tuples.
+
+    Read before AND after the rebuild: a board that already carried a
+    violation must not be bricked by a migration that merely preserved it, so
+    only violations the rebuild INTRODUCED are fatal.
+    """
+    return [tuple(row) for row in conn.execute("PRAGMA foreign_key_check").fetchall()]
+
+
+def _disable_foreign_keys(conn: sqlite3.Connection) -> bool:
+    """Turn FK enforcement off for the rebuild; ``True`` when it was on.
+
+    ``DROP TABLE tasks`` with enforcement on performs an implicit
+    ``DELETE FROM tasks``, firing every ON DELETE action a foreign board
+    declared against it: CASCADE silently empties the child table, RESTRICT
+    aborts the rebuild. ``PRAGMA foreign_keys`` is a no-op INSIDE a
+    transaction, so this runs before the SAVEPOINT and raises rather than let
+    the DROP cascade through a caller's open transaction.
+    """
+    was_on = bool(conn.execute("PRAGMA foreign_keys").fetchone()[0])
+    if not was_on:
+        return False
+    conn.execute("PRAGMA foreign_keys=OFF")
+    if conn.execute("PRAGMA foreign_keys").fetchone()[0]:
+        raise sqlite3.IntegrityError(
+            "cannot rebuild tasks: foreign key enforcement is ON and cannot be "
+            "disabled from inside an open transaction; commit or roll back first"
+        )
+    return True
+
+
+def _rename_new_table_to_tasks(conn: sqlite3.Connection) -> None:
+    """``tasks_new`` -> ``tasks`` without reparsing the rest of the schema.
+
+    ``ALTER TABLE ... RENAME`` with ``legacy_alter_table=OFF`` reparses every
+    schema object, and a VIEW — or a trigger on another table — that names
+    ``tasks`` cannot resolve it in the instant between ``DROP TABLE tasks`` and
+    this rename (``OperationalError: no such table: main.tasks``). That error
+    escapes the init pass, so every later ``connect()`` re-raises and the board
+    becomes unopenable. The legacy behaviour skips the reparse; those objects
+    already name ``tasks``, which exists again once the rename lands.
+    """
+    legacy_alter = bool(conn.execute("PRAGMA legacy_alter_table").fetchone()[0])
+    conn.execute("PRAGMA legacy_alter_table=ON")
+    try:
+        conn.execute(f"ALTER TABLE {_TASKS_NEW} RENAME TO tasks")
+    finally:
+        conn.execute(f"PRAGMA legacy_alter_table={1 if legacy_alter else 0}")
+
+
+def _introduced_foreign_key_violations(
+    conn: sqlite3.Connection, before: list[tuple]
+) -> list[tuple]:
+    """Violations present now that were not present before the rebuild."""
+    return [
+        violation
+        for violation in _foreign_key_violations(conn)
+        if violation not in before
+    ]
+
+
 def _record_marker(conn: sqlite3.Connection, report: PriorityMigrationReport) -> None:
     conn.execute(_MIGRATIONS_TABLE_SQL)
     conn.execute(
@@ -334,6 +404,113 @@ def _record_marker(conn: sqlite3.Connection, report: PriorityMigrationReport) ->
             int(time.time()),
             json.dumps(report.as_dict(), ensure_ascii=False),
         ),
+    )
+
+
+def _mark_already_enforced(conn: sqlite3.Connection, report: PriorityMigrationReport) -> None:
+    """Write the marker once, on a board whose live DDL already carries the CHECK."""
+    if not any(
+        int(record["version"]) == MIGRATION_VERSION for record in migration_records(conn)
+    ):
+        conn.execute(_MIGRATIONS_TABLE_SQL)
+        conn.execute(
+            f"INSERT OR REPLACE INTO {MIGRATIONS_TABLE} (version, name, applied_at, detail) "
+            "VALUES (?, ?, ?, ?)",
+            (MIGRATION_VERSION, MIGRATION_NAME, int(time.time()),
+             json.dumps({**report.as_dict(), "note": "board already carries the CHECK"})),
+        )
+    report.skipped_reason = "already-enforced"
+
+
+def _value_for_new_row(
+    row: dict[str, Any], name: str, report: PriorityMigrationReport
+) -> Any:
+    """One column's value for the rebuilt table, normalising ``priority``."""
+    value = row.get(name)
+    if name != "priority":
+        return value
+    stored_type = _sqlite_typeof(value)
+    coerced = _coerce(value, stored_type)
+    if coerced is None:
+        return value
+    rung, how = coerced
+    report.changes.append(
+        PriorityChange(
+            task_id=str(row.get("id")),
+            stored=_render_stored(value),
+            stored_type=stored_type,
+            rung=rung,
+            how=how,
+        )
+    )
+    return rung
+
+
+def _copy_rows_into_new_table(
+    conn: sqlite3.Connection,
+    *,
+    old_columns: list[dict[str, Any]],
+    new_names: list[str],
+    report: PriorityMigrationReport,
+) -> None:
+    """Carry every column the old board had, normalising ``priority`` on the way."""
+    old_names = [column["name"] for column in old_columns]
+    # Columns only this board carries (a foreign/imported schema) are kept
+    # rather than dropped by the rebuild.
+    for column in old_columns:
+        if column["name"] in new_names:
+            continue
+        conn.execute(f"ALTER TABLE {_TASKS_NEW} ADD COLUMN {_column_ddl(column)}")
+        report.carried_columns.append(column["name"])
+    target_names = [
+        name for name in old_names
+        if name in new_names or name in report.carried_columns
+    ]
+
+    rows = conn.execute("SELECT * FROM tasks")
+    source_names = [column[0] for column in rows.description or ()]
+    columns_csv = ", ".join(_quoted(name) for name in target_names)
+    placeholders = ", ".join("?" * len(target_names))
+    while True:
+        batch = rows.fetchmany(500)
+        if not batch:
+            break
+        for raw in batch:
+            row = dict(zip(source_names, raw))
+            values = [_value_for_new_row(row, name, report) for name in target_names]
+            conn.execute(
+                f"INSERT INTO {_TASKS_NEW} ({columns_csv}) VALUES ({placeholders})", values
+            )
+
+
+def _log_report(log: Any, report: PriorityMigrationReport) -> None:
+    """Per-row detail is durable (the report and the marker's JSON); log a sample.
+
+    The log gets the first rows of each class so one pathological board cannot
+    emit a line per card into the gateway log.
+    """
+    for change in report.fallbacks[:LOG_SAMPLE]:
+        log.warning(
+            "kanban priority migration: card %s carried %s %r, which is not on the "
+            "ladder; stored %d (the native default)",
+            change.task_id, change.stored_type, change.stored, change.rung,
+        )
+    if len(report.fallbacks) > LOG_SAMPLE:
+        log.warning(
+            "kanban priority migration: ...and %d more fallback row(s); the full list is "
+            "in %s v%d's detail column",
+            len(report.fallbacks) - LOG_SAMPLE, MIGRATIONS_TABLE, MIGRATION_VERSION,
+        )
+    for change in [c for c in report.changes if not c.is_fallback][:LOG_SAMPLE]:
+        log.info(
+            "kanban priority migration: card %s %s %r -> %d (%s)",
+            change.task_id, change.stored_type, change.stored, change.rung, change.how,
+        )
+    log.info(
+        "kanban priority migration: rebuilt tasks with CHECK (%s); %d/%d row(s) "
+        "normalised, %d fallback(s), indexes/triggers restored: %s",
+        PRIORITY_CHECK, len(report.changes), report.scanned,
+        len(report.fallbacks), ", ".join(report.restored_objects) or "none",
     )
 
 
@@ -363,17 +540,7 @@ def migrate_priority_column(
         # CHECK (or already migrated) needs no rebuild. The marker is written
         # once so a reader can see which contract this board is on and when it
         # arrived there.
-        if not any(
-            int(record["version"]) == MIGRATION_VERSION for record in migration_records(conn)
-        ):
-            conn.execute(_MIGRATIONS_TABLE_SQL)
-            conn.execute(
-                f"INSERT OR REPLACE INTO {MIGRATIONS_TABLE} (version, name, applied_at, detail) "
-                "VALUES (?, ?, ?, ?)",
-                (MIGRATION_VERSION, MIGRATION_NAME, int(time.time()),
-                 json.dumps({**report.as_dict(), "note": "board already carries the CHECK"})),
-            )
-        report.skipped_reason = "already-enforced"
+        _mark_already_enforced(conn, report)
         return report
 
     if any(int(record["version"]) == MIGRATION_VERSION for record in migration_records(conn)):
@@ -394,6 +561,11 @@ def migrate_priority_column(
 
     new_ddl = _new_table_ddl(schema_sql)
     dependents = _dependent_objects(conn)
+
+    # Both pragmas the documented rebuild recipe needs run here, before the
+    # SAVEPOINT: see the two helpers for why each is load-bearing.
+    fk_was_on = _disable_foreign_keys(conn)
+    violations_before = _foreign_key_violations(conn)
 
     # A SAVEPOINT, not BEGIN IMMEDIATE: the init pass runs in autocommit mode
     # (where SAVEPOINT/RELEASE is a transaction) but this is also callable from
@@ -418,54 +590,25 @@ def migrate_priority_column(
             )
 
         # Columns only this board carries (a foreign/imported schema) are kept
-        # rather than dropped by the rebuild.
-        for column in old_columns:
-            if column["name"] in new_names:
-                continue
-            conn.execute(f"ALTER TABLE {_TASKS_NEW} ADD COLUMN {_column_ddl(column)}")
-            report.carried_columns.append(column["name"])
-        target_names = [
-            name for name in old_names
-            if name in new_names or name in report.carried_columns
-        ]
-
-        rows = conn.execute("SELECT * FROM tasks")
-        source_names = [column[0] for column in rows.description or ()]
-        columns_csv = ", ".join(_quoted(name) for name in target_names)
-        placeholders = ", ".join("?" * len(target_names))
-        while True:
-            batch = rows.fetchmany(500)
-            if not batch:
-                break
-            for raw in batch:
-                row = dict(zip(source_names, raw))
-                values = []
-                for name in target_names:
-                    value = row.get(name)
-                    if name == "priority":
-                        coerced = _coerce(value, _sqlite_typeof(value))
-                        if coerced is not None:
-                            rung, how = coerced
-                            report.changes.append(
-                                PriorityChange(
-                                    task_id=str(row.get("id")),
-                                    stored=_render_stored(value),
-                                    stored_type=_sqlite_typeof(value),
-                                    rung=rung,
-                                    how=how,
-                                )
-                            )
-                            value = rung
-                    values.append(value)
-                conn.execute(
-                    f"INSERT INTO {_TASKS_NEW} ({columns_csv}) VALUES ({placeholders})", values
-                )
+        # rather than dropped by the rebuild, and every row is normalised.
+        _copy_rows_into_new_table(
+            conn, old_columns=old_columns, new_names=new_names, report=report
+        )
 
         conn.execute("DROP TABLE tasks")
-        conn.execute(f"ALTER TABLE {_TASKS_NEW} RENAME TO tasks")
+        _rename_new_table_to_tasks(conn)
         for _kind, name, sql in dependents:
             conn.execute(sql)
             report.restored_objects.append(name)
+
+        # Only violations this rebuild INTRODUCED are fatal: a board that
+        # already carried one must not be bricked by a migration that merely
+        # preserved it.
+        introduced = _introduced_foreign_key_violations(conn, violations_before)
+        if introduced:
+            raise sqlite3.IntegrityError(
+                f"priority rebuild left foreign key violation(s): {introduced[:5]}"
+            )
 
         report.histogram_after = typeof_histogram(conn)
         report.applied = True
@@ -478,34 +621,12 @@ def migrate_priority_column(
         except sqlite3.Error:
             pass
         raise
+    finally:
+        if fk_was_on:
+            conn.execute("PRAGMA foreign_keys=ON")
 
     if log is not None:
-        # Per-row detail is the durable part (report.changes, and the marker's
-        # JSON); the log gets the first rows of each class so one pathological
-        # board cannot emit a line per card into the gateway log.
-        for change in report.fallbacks[:LOG_SAMPLE]:
-            log.warning(
-                "kanban priority migration: card %s carried %s %r, which is not on the "
-                "ladder; stored %d (the native default)",
-                change.task_id, change.stored_type, change.stored, change.rung,
-            )
-        if len(report.fallbacks) > LOG_SAMPLE:
-            log.warning(
-                "kanban priority migration: ...and %d more fallback row(s); the full list is "
-                "in %s v%d's detail column",
-                len(report.fallbacks) - LOG_SAMPLE, MIGRATIONS_TABLE, MIGRATION_VERSION,
-            )
-        for change in [c for c in report.changes if not c.is_fallback][:LOG_SAMPLE]:
-            log.info(
-                "kanban priority migration: card %s %s %r -> %d (%s)",
-                change.task_id, change.stored_type, change.stored, change.rung, change.how,
-            )
-        log.info(
-            "kanban priority migration: rebuilt tasks with CHECK (%s); %d/%d row(s) "
-            "normalised, %d fallback(s), indexes/triggers restored: %s",
-            PRIORITY_CHECK, len(report.changes), report.scanned,
-            len(report.fallbacks), ", ".join(report.restored_objects) or "none",
-        )
+        _log_report(log, report)
     return report
 
 

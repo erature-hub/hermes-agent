@@ -307,6 +307,119 @@ def test_every_index_survives_the_rebuild_including_a_foreign_one(home):
         fresh.close()
 
 
+def test_a_view_and_a_cross_table_trigger_survive_the_rebuild(home):
+    """Schema objects that name ``tasks`` but live outside it must not brick it.
+
+    ``ALTER TABLE tasks_new RENAME TO tasks`` with ``legacy_alter_table=OFF``
+    reparses every schema object; a VIEW or a trigger on another table that
+    reads ``tasks`` cannot resolve it in the instant between ``DROP TABLE`` and
+    the rename, so the rebuild raises — and because the exception leaves the
+    init pass, EVERY later ``connect()`` re-raises and the board is unopenable.
+    """
+    db_path = _seed_legacy_board([("a", "low"), ("b", 10)])
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        "CREATE VIEW board_priorities AS SELECT id, priority FROM tasks;\n"
+        "CREATE TABLE audit (id INTEGER PRIMARY KEY);\n"
+        "CREATE TRIGGER audit_touch AFTER INSERT ON audit BEGIN SELECT COUNT(*) FROM tasks; END;"
+    )
+    conn.commit()
+    conn.close()
+
+    kb.init_db()
+
+    with kbc.connect_closing() as conn:
+        assert kbps.has_priority_check(conn) is True
+        assert [tuple(row) for row in conn.execute(
+            "SELECT id, priority FROM board_priorities ORDER BY id"
+        )] == [("a", 1), ("b", 10)]
+        assert [row["name"] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND name='audit_touch'"
+        )] == ["audit_touch"]
+        # The trigger still RESOLVES `tasks`, not merely exists in sqlite_master.
+        conn.execute("INSERT INTO audit (id) VALUES (1)")
+        assert conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0] == 1
+
+    # The regression's real bite: the next open of the same board must not raise.
+    with kbc.connect_closing() as conn:
+        assert kbps.has_priority_check(conn) is True
+        assert conn.execute("SELECT COUNT(*) FROM board_priorities").fetchone()[0] == 2
+
+
+def test_a_cascade_child_table_keeps_its_rows_across_the_rebuild(home):
+    """``DROP TABLE tasks`` with FK enforcement ON fires the child's ON DELETE.
+
+    ``connect()`` turns ``PRAGMA foreign_keys`` ON for every kanban connection,
+    so a foreign board declaring ``REFERENCES tasks(id) ON DELETE CASCADE``
+    loses every child row to the rebuild while the migration cheerfully reports
+    ``applied=True`` — the exact invisible-contract class this module exists to
+    kill. The rebuild must run with enforcement off, then prove no NEW
+    violation was introduced.
+    """
+    db_path = _seed_legacy_board([("a", "low"), ("b", 10)])
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.executescript(
+        "CREATE TABLE task_notes ("
+        " id INTEGER PRIMARY KEY,"
+        " task_id TEXT REFERENCES tasks(id) ON DELETE CASCADE,"
+        " note TEXT);"
+    )
+    conn.execute("INSERT INTO task_notes (task_id, note) VALUES ('a', 'keep'), ('b', 'keep too')")
+    conn.commit()
+    assert conn.execute("SELECT COUNT(*) FROM task_notes").fetchone()[0] == 2
+    conn.close()
+
+    kb.init_db()
+
+    with kbc.connect_closing() as conn:
+        assert kbps.has_priority_check(conn) is True
+        # The pragma is restored for the rest of the session's work.
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM task_notes").fetchone()[0] == 2
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert [row["table"] for row in conn.execute(
+            "PRAGMA foreign_key_list(task_notes)"
+        )] == ["tasks"]
+        assert {row[0] for row in conn.execute("SELECT typeof(priority) FROM tasks")} == {
+            "integer"
+        }
+
+
+def test_a_pre_existing_foreign_key_violation_does_not_brick_the_rebuild(home):
+    """A board already carrying FK debt still migrates; the debt is preserved.
+
+    ``foreign_key_check`` after the rebuild rejects only violations the rebuild
+    INTRODUCED. Aborting on a pre-existing one would raise out of the init pass
+    and make the board unopenable — the same regression class, one layer in.
+    """
+    db_path = _seed_legacy_board([("a", "low"), ("b", 10)])
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        "CREATE TABLE task_notes ("
+        " id INTEGER PRIMARY KEY,"
+        " task_id TEXT REFERENCES tasks(id) ON DELETE CASCADE,"
+        " note TEXT);"
+    )
+    # foreign_keys is OFF on this bare connection, so the dangling row lands.
+    conn.execute("INSERT INTO task_notes (task_id, note) VALUES ('a', 'ok'), ('ghost', 'dangling')")
+    conn.commit()
+    conn.close()
+
+    kb.init_db()
+
+    with kbc.connect_closing() as conn:
+        assert kbps.has_priority_check(conn) is True
+        assert conn.execute("SELECT COUNT(*) FROM task_notes").fetchone()[0] == 2
+        assert [tuple(row)[:3] for row in conn.execute(
+            "PRAGMA foreign_key_check"
+        )] == [("task_notes", 2, "tasks")]
+        detail = json.loads(kbps.migration_records(conn)[0]["detail"])
+        assert detail["applied"] is True
+        assert detail["changed"] == 1
+
+
 # ---------------------------------------------------------------------------
 # Import: an archive must not reintroduce the type
 # ---------------------------------------------------------------------------
