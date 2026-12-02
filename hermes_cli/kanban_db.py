@@ -2013,6 +2013,31 @@ def _park_intent(
     return released is None
 
 
+def human_park_kind(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """The human gate still holding this card, or ``None``. Read-only.
+
+    The public, human-scoped face of :func:`_park_intent`: it answers "does a
+    person owe this card an answer?" and nothing else.
+
+    * ``dependency`` is never a park — that lane waits on parents, not people,
+      and must promote the moment they land.
+    * A RELEASED park answers ``None`` even though ``block_kind`` still names
+      the kind: ``unblock_task`` keeps the column for unblock-loop detection,
+      and only the event log records the release.
+
+    Callers that would move a card out of the lane a human is watching (the
+    time lane in :func:`schedule_task`, an operator-facing refusal message)
+    ask this first instead of reading ``status`` or ``block_kind`` directly.
+    """
+    row = conn.execute(
+        "SELECT block_kind FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    kind = _row_get(row, "block_kind")
+    if kind in HUMAN_GATE_BLOCK_KINDS and _park_intent(conn, task_id, kind):
+        return kind
+    return None
+
+
 def _latest_event(
     conn: sqlite3.Connection, task_id: str, kind: str, run_id: Optional[int] = None,
 ) -> Optional[sqlite3.Row]:
@@ -3913,8 +3938,25 @@ def schedule_task(
     expected_run_id: Optional[int] = None,
 ) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable)
-    until ``unblock_task`` re-gates it."""
+    until ``unblock_task`` re-gates it.
+
+    A card HELD FOR A HUMAN is refused (``False``; no status write, no run, no
+    event). ``scheduled`` is the time lane, and taking a ``needs_input``/
+    ``capability`` park out of it rewrites the one column that records who owes
+    the card an answer: the paired ``unblock_task`` then resolves a parentless
+    card straight to ``ready`` and the gate is gone — measured on the deployed
+    runtime, on ``origin/main`` + #19, and on ``fork/main`` (``block_kind``
+    stays ``needs_input`` throughout; only the status moves, so ``_park_intent``
+    never gets consulted on the resume path). Release the gate with ``kanban
+    unblock`` first — that is the operator's decision — and schedule after.
+
+    The park is read through :func:`human_park_kind` (event log first), so a
+    park whose status column drifted is refused too, and a RELEASED card
+    schedules normally.
+    """
     with write_txn(conn):
+        if human_park_kind(conn, task_id) is not None:
+            return False
         params: list[Any] = [task_id]
         sql = """
             UPDATE tasks
