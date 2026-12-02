@@ -103,6 +103,10 @@ type KanbanMessages = {
   evtParentReopened: (parent: string) => string
   evtAssignedTo: (assignee: string) => string
   evtUnassigned: string
+  /** A card whose assignee this host has no profile for: it can never spawn. */
+  unknownLane: (assignee: string) => string
+  unknownLaneTip: (assignee: string, liveProfiles: string) => string
+  evtSkippedNonspawnable: (assignee: string) => string
   evtCommentBy: (author: string) => string
   evtClaimedReview: string
   evtClaimedWorker: string
@@ -335,6 +339,10 @@ export const en: KanbanMessages = {
   evtParentReopened: parent => `parent ${parent} reopened`,
   evtAssignedTo: assignee => `assigned to ${assignee}`,
   evtUnassigned: 'unassigned',
+  unknownLane: assignee => `No profile named “${assignee}” on this host`,
+  unknownLaneTip: (assignee, live) =>
+    `Nothing here can run “${assignee}”, so this card can never be dispatched. Live profiles: ${live}. Reassign it to one of them — reassigning works even when this card's view does not.`,
+  evtSkippedNonspawnable: assignee => `skipped: no profile named “${assignee}” on this host`,
   evtCommentBy: author => `comment by ${author}`,
   evtClaimedReview: 'claimed by a review agent',
   evtClaimedWorker: 'claimed by a worker',
@@ -566,6 +574,10 @@ const ja: KanbanMessages = {
   evtParentReopened: parent => `親 ${parent} が再オープン`,
   evtAssignedTo: assignee => `${assignee} に割り当て`,
   evtUnassigned: '割り当て解除',
+  unknownLane: assignee => `このホストに「${assignee}」というプロファイルはありません`,
+  unknownLaneTip: (assignee, live) =>
+    `このホストには「${assignee}」を実行できるものが無いため、このカードはディスパッチされません。有効なプロファイル: ${live}。いずれかに再割り当てしてください — カードの表示が壊れていても再割り当ては機能します。`,
+  evtSkippedNonspawnable: assignee => `スキップ: このホストに「${assignee}」というプロファイルはありません`,
   evtCommentBy: author => `${author} のコメント`,
   evtClaimedReview: 'レビューエージェントが取得',
   evtClaimedWorker: 'ワーカーが取得',
@@ -796,6 +808,10 @@ const zh: KanbanMessages = {
   evtParentReopened: parent => `父任务 ${parent} 已重新打开`,
   evtAssignedTo: assignee => `分配给 ${assignee}`,
   evtUnassigned: '取消分配',
+  unknownLane: assignee => `此主机上没有名为“${assignee}”的配置档`,
+  unknownLaneTip: (assignee, live) =>
+    `此主机上没有任何东西能运行“${assignee}”，因此这张卡片永远不会被派发。可用的配置档：${live}。请重新分配给其中之一——即使卡片视图无法打开，重新分配也仍然有效。`,
+  evtSkippedNonspawnable: assignee => `已跳过：此主机上没有名为“${assignee}”的配置档`,
   evtCommentBy: author => `${author} 的评论`,
   evtClaimedReview: '被审查代理领取',
   evtClaimedWorker: '被工作单元领取',
@@ -1024,6 +1040,10 @@ const zhHant: KanbanMessages = {
   evtParentReopened: parent => `父任務 ${parent} 已重新開啟`,
   evtAssignedTo: assignee => `指派給 ${assignee}`,
   evtUnassigned: '取消指派',
+  unknownLane: assignee => `此主機上沒有名為「${assignee}」的設定檔`,
+  unknownLaneTip: (assignee, live) =>
+    `此主機上沒有任何東西能執行「${assignee}」，因此這張卡片永遠不會被派送。可用的設定檔：${live}。請重新指派給其中之一——即使卡片檢視無法開啟，重新指派仍然有效。`,
+  evtSkippedNonspawnable: assignee => `已跳過：此主機上沒有名為「${assignee}」的設定檔`,
   evtCommentBy: author => `${author} 的留言`,
   evtClaimedReview: '被審查代理領取',
   evtClaimedWorker: '被工作單元領取',

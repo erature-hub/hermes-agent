@@ -32,6 +32,9 @@ let detail: object
 let client: QueryClient
 let disposeApi: () => void
 let disposeLocales: () => void
+// The live lane roster `/profiles` answers with — the drawer's authority on
+// whether a card's assignee is a lane at all.
+let roster: { name: string }[] = []
 
 const rest = vi.fn(async (path: string, options?: PluginRestOptions): Promise<unknown> => {
   if (path === '/tasks/t_example/attachments' && options?.method === 'POST') {
@@ -53,7 +56,7 @@ const rest = vi.fn(async (path: string, options?: PluginRestOptions): Promise<un
   }
 
   if (path === '/profiles') {
-    return { profiles: [] }
+    return { profiles: roster }
   }
 
   if (path === '/orchestration') {
@@ -64,6 +67,7 @@ const rest = vi.fn(async (path: string, options?: PluginRestOptions): Promise<un
 })
 
 beforeEach(() => {
+  roster = []
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   disposeLocales = registerPluginLocales('kanban', KANBAN_LOCALES)
   disposeApi = bindApi(
@@ -432,5 +436,48 @@ describe('blocked task detail', () => {
         expect.objectContaining({ method: 'PATCH', body: { status: 'ready' } })
       )
     )
+  })
+})
+
+describe('an assignee that is not a profile on this host', () => {
+  // The 23-hour incident: a card on `assignee=era` (an identity, not a lane)
+  // was never claimed, and its detail view answered `403 profile_scope_mismatch`
+  // because the name was routed to a backend as if it were a profile.
+  const stranded = (assignee: string) => ({
+    ...legacyDetail,
+    task: { ...legacyDetail.task, assignee, status: 'ready' }
+  })
+
+  it('names the dead lane and the live ones instead of guessing', async () => {
+    roster = [{ name: 'cypher' }, { name: 'sage' }]
+    detail = stranded('era')
+    openDrawer()
+
+    const note = await screen.findByText(/this card can never be dispatched/)
+    expect(note.textContent).toContain('“era”')
+    expect(note.textContent).toContain('cypher, sage')
+    // The control is still a picker: reassigning is the recovery path.
+    expect(screen.getByRole('button', { name: /era/ })).toBeTruthy()
+  })
+
+  it('never addresses the dead name to the backend', async () => {
+    // The panel's own authority is the live roster: it must not route `era`
+    // anywhere (that request is what the gateway answers 403 to).
+    roster = [{ name: 'cypher' }]
+    detail = stranded('era')
+    openDrawer()
+    await screen.findByText(/this card can never be dispatched/)
+
+    const paths = rest.mock.calls.map(([path]) => String(path))
+    expect(paths.filter(path => path.includes('era'))).toEqual([])
+    expect(paths).toContain('/profiles')
+  })
+
+  it('stays quiet for a live lane', async () => {
+    roster = [{ name: 'cypher' }]
+    detail = stranded('cypher')
+    openDrawer()
+    await screen.findByText('cypher')
+    expect(screen.queryByText(/this card can never be dispatched/)).toBeNull()
   })
 })
