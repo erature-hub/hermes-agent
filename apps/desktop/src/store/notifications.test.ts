@@ -3,7 +3,14 @@ import { beforeEach, expect, test, vi } from 'vitest'
 
 import { en } from '@/i18n/en'
 
-import { $notifications, clearNotifications, isDiskFullErrorMessage, notifyError } from './notifications'
+import {
+  $notifications,
+  clearNotifications,
+  isDiskFullErrorMessage,
+  MAX_NOTIFICATIONS,
+  notify,
+  notifyError
+} from './notifications'
 import { $backendRestartRequest, $routeRequest } from './recovery-requests'
 
 beforeEach(() => {
@@ -250,4 +257,23 @@ test('a long object-detail message keeps the fallback toast and puts the sentenc
   notifyError(new Error(objectDetail(sshAuthFailed, 'auth-failed')), 'Test failed')
 
   expect($notifications.get()[0]).toMatchObject({ message: 'Test failed', detail: sshAuthFailed })
+})
+
+test('caps non-persistent notifications at MAX_NOTIFICATIONS while preserving persistent cards', () => {
+  notify({ id: 'keep-me', kind: 'warning', message: 'Standing notice', persistent: true, durationMs: 0 })
+
+  for (let i = 0; i < MAX_NOTIFICATIONS + 15; i += 1) {
+    notify({ kind: 'error', message: `Burst error ${i}`, durationMs: 0 })
+  }
+
+  const all = $notifications.get()
+  const persistent = all.filter(item => item.persistent)
+  const nonPersistent = all.filter(item => !item.persistent)
+
+  expect(persistent).toHaveLength(1)
+  expect(persistent[0]?.id).toBe('keep-me')
+  expect(nonPersistent).toHaveLength(MAX_NOTIFICATIONS)
+  expect(nonPersistent[0]?.message).toBe(`Burst error ${MAX_NOTIFICATIONS + 14}`)
+  // Clean up persistent card so subsequent tests start empty.
+  $notifications.set([])
 })

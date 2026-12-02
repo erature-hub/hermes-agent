@@ -28,7 +28,12 @@ import {
 } from '@hermes/plugin-sdk'
 
 // Native completion notification.
-import { bindCompletionNotify, type CompletionEvent, onKanbanEventsFrame } from './completion-notify'
+import {
+  bindCompletionNotify,
+  type CompletionEvent,
+  onKanbanEventsFrame,
+  unbindCompletionNotify
+} from './completion-notify'
 import type {
   BoardExportResult,
   BoardImportResult,
@@ -189,9 +194,11 @@ export const routedToScope = (query: { queryKey: readonly unknown[] }): boolean 
  *  fallback — the socket just makes the board feel instant. */
 function onEventsFrame(scope: string, slug: string, data: unknown, selectedSlug = slug): void {
   const frame = data as { cursor?: unknown; events?: CompletionEvent[] }
+  const key = cursorKey(scope, slug)
+  const previousCursor = eventCursorByBoard.get(key)
 
-  if (typeof frame?.cursor === 'number') {
-    eventCursorByBoard.set(cursorKey(scope, slug), frame.cursor)
+  if (typeof frame?.cursor === 'number' && (previousCursor === undefined || frame.cursor > previousCursor)) {
+    eventCursorByBoard.set(key, frame.cursor)
   }
 
   const events = frame?.events
@@ -200,11 +207,22 @@ function onEventsFrame(scope: string, slug: string, data: unknown, selectedSlug 
     return
   }
 
+  // Filter out historical events replayed when pluginSocket reconnects with its
+  // initial `since` query param — avoids a React Query refetch storm on reconnect.
+  const freshEvents =
+    previousCursor === undefined
+      ? events
+      : events.filter(event => typeof event.id !== 'number' || event.id > previousCursor)
+
+  if (!freshEvents.length) {
+    return
+  }
+
   void queryClient.invalidateQueries({ queryKey: boardKeyPrefix(scope) })
   // Any event can change a board's card count — keep the switcher badge honest.
   void queryClient.invalidateQueries({ queryKey: boardsKey(scope) })
 
-  for (const taskId of new Set(events.map(event => event.task_id).filter(Boolean))) {
+  for (const taskId of new Set(freshEvents.map(event => event.task_id).filter(Boolean))) {
     void queryClient.invalidateQueries({ queryKey: taskKey(scope, slug, taskId!) })
 
     if (selectedSlug !== slug) {
@@ -214,7 +232,7 @@ function onEventsFrame(scope: string, slug: string, data: unknown, selectedSlug 
 
   // Completion notification (after invalidation so notify failure
   // never interferes with cache invalidation).
-  void onKanbanEventsFrame(slug, events).catch(() => undefined)
+  void onKanbanEventsFrame(slug, freshEvents, scope).catch(() => undefined)
 }
 
 // A persisted, subscribable atom (the structural slice we need — avoids
@@ -380,6 +398,7 @@ export function bindApi(
   return () => {
     socketGeneration += 1
     eventCursorByBoard.clear()
+    unbindCompletionNotify()
     unsubs.forEach(unsub => unsub())
     close?.()
     rest = null
