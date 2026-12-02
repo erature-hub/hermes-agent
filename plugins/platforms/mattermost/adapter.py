@@ -167,6 +167,7 @@ class MattermostAdapter(BasePlatformAdapter):
         self._slash_runner: Any = None  # the native :8066 slash/actions server, when this bot owns it
         self._root_id_cache: dict[str, str] = {}  # post_id → thread root_id (see _resolve_root_id)
         self._peer_username_cache: dict[str, str] = {}  # user_id → @username (see _resolve_username)
+        self._typing_tasks: set[asyncio.Task] = set()  # pre-dispatch typing indicators in flight
 
     # --- Native slash server + live-adapter registry ---
 
@@ -327,6 +328,13 @@ class MattermostAdapter(BasePlatformAdapter):
                 isinstance(metadata, dict) and (metadata.get("thread_id") or metadata.get("root_id")))
             if candidate:
                 payload["root_id"] = await self._resolve_root_id(str(candidate))
+        elif isinstance(metadata, dict) and (metadata.get("thread_id") or metadata.get("root_id")):
+            # reply_mode=off only means "do not invent a thread for a flat post": a caller that hands
+            # us a thread still gets nested there, so progress/answers land in the conversation that
+            # asked. A broken root is NOT retried flat here — only notify-worthy content falls back
+            # (see _post_preserving_thread).
+            candidate = metadata.get("thread_id") or metadata.get("root_id")
+            payload["root_id"] = await self._resolve_root_id(str(candidate))
         return await self._post_preserving_thread(chat_id, payload, metadata)
 
     async def _post_with_file(self, chat_id: str, file_id: str, caption: Optional[str], reply_to: Optional[str],
@@ -431,11 +439,32 @@ class MattermostAdapter(BasePlatformAdapter):
     # --- Optional overrides ---
 
     async def send_typing(self, chat_id: str, metadata: _Metadata = None) -> None:
-        await self._api_post(f"users/{self._bot_user_id}/typing", {"channel_id": chat_id})
+        """Signal typing in the thread the turn belongs to.
+
+        Mattermost's typing endpoint scopes to a channel; ``parent_id`` narrows it to a thread so a
+        threaded conversation shows the indicator where the conversation is. The gateway's typing
+        refresh passes the turn's ``{"thread_id": ...}`` (see ``_thread_metadata_for_source``).
+        """
+        payload: dict[str, Any] = {"channel_id": chat_id}
+        parent_id = None
+        if isinstance(metadata, dict):
+            parent_id = metadata.get("thread_id") or metadata.get("root_id")
+        if parent_id:
+            payload["parent_id"] = str(parent_id)
+        await self._api_post(f"users/{self._bot_user_id}/typing", payload)
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
         payload = _with_mentions_disabled({"message": self.format_message(content)})
         return _post_result(await self._api("PUT", f"posts/{message_id}/patch", payload), "Failed to edit post")
+
+    async def delete_message(self, chat_id: str, message_id: str) -> bool:
+        """Delete a post; Mattermost answers ``{"status": "OK"}`` only when it is gone.
+
+        Used by the stream consumer's fresh-final cleanup to remove a stale preview, so it reports
+        success only on the server's own confirmation (an empty body is a failed DELETE).
+        """
+        data = await self._api("DELETE", f"posts/{message_id}")
+        return bool(data) and data.get("status") == "OK"
 
     async def send_image(self, chat_id: str, image_url: str, caption: Optional[str] = None,
                          reply_to: Optional[str] = None, metadata: _Metadata = None) -> SendResult:
@@ -850,6 +879,13 @@ class MattermostAdapter(BasePlatformAdapter):
             for post in posts.values()
         )
 
+    async def _signal_typing(self, channel_id: str, thread_id: Optional[str]) -> None:
+        """Best-effort pre-dispatch typing indicator; a transport hiccup must not reach the loop."""
+        try:
+            await self.send_typing(channel_id, {"thread_id": thread_id} if thread_id else None)
+        except Exception as exc:  # health: allow BLE001 -- an indicator is cosmetic, the turn is not
+            logger.debug("Mattermost: pre-dispatch typing indicator failed for %s: %s", channel_id, exc)
+
     async def _handle_ws_event(self, event: dict[str, Any]) -> None:
         if event.get("event") != "posted":
             return
@@ -862,6 +898,16 @@ class MattermostAdapter(BasePlatformAdapter):
         sender_id, post_id = post.get("user_id", ""), post.get("id", "")
         if sender_id == self._bot_user_id or post.get("type") or self._dedup.is_duplicate(post_id):
             return
+        post_props = post.get("props") if isinstance(post.get("props"), dict) else {}
+        if str(post_props.get("from_webhook", "")).lower() == "true" or str(
+                post_props.get("from_bot", "")).lower() == "true":
+            # A webhook/bot post that does not name this bot must not wake it: two webhooks pointed at
+            # each other would hold an unbounded conversation. Checked by mention here rather than by
+            # _apply_channel_gating below, because a DM is never mention-gated.
+            identities = {f"@{name}".lower() for name in (self._bot_username, self._bot_user_id) if name}
+            if not any(identity in (post.get("message") or "").lower() for identity in identities):
+                logger.debug("Mattermost: ignoring un-mentioned webhook/bot post %s", post_id)
+                return
         channel_id, is_dm = post.get("channel_id", ""), data.get("channel_type", "O") == "D"
         raw_message_text = post.get("message", "")
         message_text = raw_message_text
@@ -870,11 +916,12 @@ class MattermostAdapter(BasePlatformAdapter):
             if message_text is None:
                 return
         # Thread support: replies use root_id; in thread mode a top-level channel post is itself a valid root.
-        thread_id = post.get("root_id") or None
-        if not thread_id and self._reply_mode == "thread" and not is_dm and post_id:
-            thread_id = post_id
-        if post_id:  # seed the cache so outbound replies need no extra lookup for this post
-            self._root_id_cache[post_id] = thread_id or post_id
+        # A DM is ONE conversation: an in-thread DM reply carries root_id on the wire, but keying the
+        # session on it fragments one DM into a session per thread, so DMs keep thread_id=None.
+        thread_id = None if is_dm else (
+            post.get("root_id") or (post_id if self._reply_mode == "thread" and post_id else None))
+        if post_id:  # seed the cache with the WIRE thread, not the session key: outbound replies still nest
+            self._root_id_cache[post_id] = post.get("root_id") or post_id
         if message_text[:1].isspace() and message_text.lstrip().startswith("/"):
             message_text = message_text.lstrip()
         chat_type = _CHANNEL_TYPE_MAP.get(data.get("channel_type", "O"), "channel")
@@ -896,6 +943,14 @@ class MattermostAdapter(BasePlatformAdapter):
                             MessageType.DOCUMENT)
         else:
             msg_type = MessageType.TEXT
+        if channel_id and msg_type != MessageType.COMMAND:
+            # Signal typing before dispatch: the gateway's own typing refresh starts inside
+            # handle_message, and the peer-thread wait in _enrich_with_peer_thread_context (up to
+            # ~18 s) runs before that. Mattermost typing is channel state that lapses after ~5 s,
+            # so this is an early refresh of the same indicator, not a duplicate message.
+            typing_task = asyncio.create_task(self._signal_typing(channel_id, thread_id))
+            self._typing_tasks.add(typing_task)
+            typing_task.add_done_callback(self._typing_tasks.discard)
         if msg_type != MessageType.COMMAND:
             message_text = await self._enrich_with_peer_thread_context(
                 thread_id=thread_id, post_id=post_id, sender_id=sender_id,
