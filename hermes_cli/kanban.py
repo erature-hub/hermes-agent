@@ -1006,6 +1006,19 @@ def _cmd_block(args: argparse.Namespace) -> int:
         return _bulk_apply(ids, op, ok_msg, lambda tid: f"cannot block {tid}")
 
 
+def _schedule_refusal(conn, tid: str) -> str:
+    """Name the reason ``schedule`` refused a card, in the operator's terms.
+
+    ``scheduled`` is the time lane, so the two refusals an operator can hit are
+    worlds apart: a card held for a human (release the gate first — that
+    decision is theirs) and a card in a lane the time lane does not accept.
+    """
+    if kb.human_park_kind(conn, tid) is not None:
+        return (f"cannot schedule {tid} (held for a human — release the gate "
+                f"with 'kanban unblock {tid}' first)")
+    return f"cannot schedule {tid}"
+
+
 def _cmd_schedule(args: argparse.Namespace) -> int:
     reason = _joined_words(args.reason)
     author = _profile_author()
@@ -1014,7 +1027,8 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
         op = _commented(conn, reason, author, "SCHEDULED", lambda tid: kb.schedule_task(
             conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid)))
-        return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}", lambda tid: f"cannot schedule {tid}")
+        return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}",
+                           lambda tid: _schedule_refusal(conn, tid))
 
 
 def _cmd_unblock(args: argparse.Namespace) -> int:
