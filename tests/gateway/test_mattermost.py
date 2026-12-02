@@ -541,6 +541,10 @@ class TestMattermostMediaTypes:
         self.adapter = _make_adapter()
         self.adapter._bot_user_id = "bot_user_id"
         self.adapter.handle_message = AsyncMock()
+        # Downloading is a credentialed side effect: only an explicit True from the gateway's check
+        # starts the fetch (an unregistered check is "trust unknown", i.e. no download). The runner
+        # always installs a real check; this fixture states its verdict so the MIME path is exercised.
+        self.adapter.set_authorization_check(lambda *args, **kwargs: True)
 
     def _make_event(self, file_ids):
         post_data = {
