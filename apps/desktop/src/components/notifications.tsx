@@ -41,6 +41,9 @@ const tone: Record<NotificationKind, { icon: IconComponent; iconClass: string; v
 }
 
 const STACK_SURFACE = 'pointer-events-auto border border-(--stroke-nous) bg-popover/95 shadow-nous backdrop-blur-md'
+// Expanded stacks drop per-card backdrop-blur to avoid stacking N compositor
+// blur layers over the workspace when a burst is expanded.
+const STACK_SURFACE_EXPANDED = 'pointer-events-auto border border-(--stroke-nous) bg-popover shadow-nous'
 
 function partitionNotifications(notifications: AppNotification[]) {
   const defaultStack: AppNotification[] = []
@@ -144,7 +147,19 @@ function TopCenterStack({
           <Button
             className="-mr-2"
             onClick={() => {
-              notifications.forEach(notification => noteUserDismissed(notification.id))
+              // Deduplicate friction telemetry by code-defined notice id so
+              // clearing a burst doesn't hammer storage/RPCs N times.
+              const seenNoticeIds = new Set<string>()
+
+              for (const notification of notifications) {
+                const noticeId = noticeIdForToast(notification.id)
+
+                if (!seenNoticeIds.has(noticeId)) {
+                  seenNoticeIds.add(noticeId)
+                  noteUserDismissed(notification.id)
+                }
+              }
+
               clearNotifications()
             }}
             size="xs"
@@ -222,7 +237,7 @@ export function NotificationDeck({
       onSwipe={(notification, _side, action) => {
         void action.depart(() => userDismiss(notification.id))
       }}
-      surfaceClassName={cn(STACK_SURFACE, 'rounded-lg')}
+      surfaceClassName={cn(expanded ? STACK_SURFACE_EXPANDED : STACK_SURFACE, 'rounded-lg')}
       swipeDirections={['left', 'right']}
     >
       {(notification, action) => <NotificationItem notification={notification} stack={action} />}

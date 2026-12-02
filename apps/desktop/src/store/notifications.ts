@@ -58,6 +58,10 @@ export interface NotificationInput {
 let notificationCounter = 0
 const timers = new Map<string, number>()
 
+/** Maximum non-persistent notifications retained in memory. Persistent cards
+ *  are never evicted by transient bursts. */
+export const MAX_NOTIFICATIONS = 25
+
 export const $notifications = atom<AppNotification[]>([])
 
 function defaultDuration(kind: NotificationKind) {
@@ -361,8 +365,24 @@ function showNotification(input: NotificationInput, errorCategory: ErrorToastCat
 
   window.clearTimeout(timers.get(id))
   timers.delete(id)
-  // Visual depth is capped by CardStack, not by discarding queued notifications.
-  $notifications.set([notification, ...$notifications.get().filter(item => item.id !== id)])
+
+  const combined = [notification, ...$notifications.get().filter(item => item.id !== id)]
+  const kept: AppNotification[] = []
+  let nonPersistentCount = 0
+
+  for (const item of combined) {
+    if (item.persistent) {
+      kept.push(item)
+    } else if (nonPersistentCount < MAX_NOTIFICATIONS) {
+      kept.push(item)
+      nonPersistentCount += 1
+    } else {
+      window.clearTimeout(timers.get(item.id))
+      timers.delete(item.id)
+    }
+  }
+
+  $notifications.set(kept)
 
   const duration = input.durationMs ?? defaultDuration(kind)
 
