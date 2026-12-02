@@ -795,7 +795,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     body                 TEXT,
     assignee             TEXT,
     status               TEXT NOT NULL,
-    priority             INTEGER DEFAULT 0,
+    priority             INTEGER DEFAULT 0 CHECK (typeof(priority) = 'integer'),
     created_by           TEXT,
     created_at           INTEGER NOT NULL,
     started_at           INTEGER,

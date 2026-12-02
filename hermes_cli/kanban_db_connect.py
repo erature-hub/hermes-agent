@@ -994,6 +994,12 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE task_events SET kind = ? WHERE kind = ?", (new, old))
 
     _rebuild_drifted_tables(conn)
+    # Schema-level half of the priority invariant: rebuild a board whose
+    # ``tasks`` table predates the ``typeof(priority) = 'integer'`` CHECK onto
+    # the current definition, normalising TEXT/REAL rows through the one ladder
+    # (see hermes_cli.kanban_db_priority_schema). No-op once a board has it.
+    from hermes_cli.kanban_db_priority_schema import migrate_priority_column
+    migrate_priority_column(conn, schema_sql=_kb.SCHEMA_SQL, log=_kb._log)
 
 
 def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:
