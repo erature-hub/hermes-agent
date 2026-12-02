@@ -409,6 +409,25 @@ def _prompt_frame(authority, ref, row, worker, frame):
     return True
 
 
+def _env_without_lazy_installs(base: dict[str, str] | None) -> dict[str, str]:
+    """*base* (or a copy of the process env) with the worker's lazy-install probe off.
+
+    The owner that spawns a managed worker has already selected this profile's
+    environment, so the worker's own ``prepare_launch`` dependency check re-does
+    work the owner just did (measured ~47 s) behind every spawn. It is a
+    latency probe, not a correctness gate: a missing dependency still fails the
+    worker loudly on first use. ``None`` keeps the previous "inherit the parent
+    env" meaning -- the same bytes, plus this one setting.
+    """
+    # ``base is None`` is the caller's "inherit the parent env" case, which is what
+    # ``_worker_env`` returned before this setting existed: this copies the SAME env
+    # to add one non-secret latency flag, it does not widen a profile-scoped child's
+    # view. The routed/multiplex paths below build their own scrubbed env.
+    env = dict(os.environ) if base is None else base  # health: allow PS-P05 -- inherit-as-before, plus one non-secret flag
+    env['HERMES_DISABLE_LAZY_INSTALLS'] = '1'
+    return env
+
+
 def _worker_env(authority):
     """Child env for the OWNING profile under multiplex: its HERMES_HOME plus its ``.env``
     secrets over a scrubbed base, never the launch profile's process environment (the same
@@ -420,12 +439,12 @@ def _worker_env(authority):
     from tools.environments.local import _is_routed_home
     home = Path(str(authority.profile_id))
     if not home.is_absolute():
-        return None
+        return _env_without_lazy_installs(None)
     # Keyed on the worker's OWNING profile, not only the process-wide multiplex flag: a worker for
     # another profile must never inherit the launch environ even when that flag reads False.
     routed = _is_routed_home(home)
     if not routed and not is_multiplex_active():
-        return None
+        return _env_without_lazy_installs(None)
     from agent.secret_scope import build_profile_secret_scope
     from tools.environments.local import _scrub_credentials, build_subprocess_env, strip_launch_profile_env
     # The scrub removes credentials, not settings: the launch profile's TERMINAL_* policy and
@@ -442,6 +461,7 @@ def _worker_env(authority):
         secrets = {**_launch_env_only_credentials(home, env), **secrets}
     env.update({k: v for k, v in secrets.items() if v is not None})
     env['HERMES_HOME'] = str(home)
+    _env_without_lazy_installs(env)
     from hermes_constants import apply_subprocess_home_env
     apply_subprocess_home_env(env)
     return env

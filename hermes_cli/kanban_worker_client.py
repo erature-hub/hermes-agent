@@ -15,6 +15,31 @@ import sys
 import time
 from typing import Optional
 
+# The worker is spawned as a bare ``sys.executable -m``: it has no console-script
+# entrypoint, so nothing on this path has loaded the user's ``.env`` the way
+# ``hermes_cli.main`` does. Without this call every ``${env:VAR}`` reference in a
+# profile config degrades to a LITERAL placeholder -- measured: a config resolved
+# before this call yields ``Authorization: Bearer ${env:...}``, and the same config
+# resolved after it yields the real token. A worker touching the ``github`` or
+# ``hindsight`` MCP server then fails auth and exits non-zero.
+#
+# Evidence this is not theoretical: across 1218 run outcomes in three days, the 28
+# whose worker output carried "keeping the literal placeholder" were ALL
+# crashes/gave-ups -- zero successes. Load the environment here, before any config
+# or tool registry is read.
+#
+# This block sits BELOW ``import sys`` on purpose: the failure path reports through
+# ``sys.stderr``, so importing it first would turn a degraded worker into a
+# ``NameError`` at import time whenever ``.env`` was unreadable.
+try:
+    from hermes_cli.env_loader import load_hermes_dotenv
+
+    load_hermes_dotenv()
+except Exception as _env_exc:  # health: allow BLE001 -- env loading must never be fatal
+    # A worker that cannot read .env still runs, degraded, exactly as before this
+    # change; the failure is reported rather than silently swallowed.
+    print(f"kanban worker: could not load the user dotenv: {_env_exc}", file=sys.stderr)
+
 # A worker that loses its owner (a dropped socket, a restart, `hermes update` draining it or a new
 # owner still starting) waits for it instead of exiting: the condition is the host's, not the card's,
 # and a failed exit here spends the card's failure budget and lets the owner end the turn. Asking
