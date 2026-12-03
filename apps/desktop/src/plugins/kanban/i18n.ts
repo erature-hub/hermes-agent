@@ -361,7 +361,10 @@ export const en: KanbanMessages = {
         ? 'The worker hit a capability wall it cannot get past.'
         : kind === 'transient'
           ? 'The worker failed on a transient error.'
-          : 'The worker reported a dependency it must wait on.',
+          : kind === 'respawn_guard_exhausted'
+            ? 'The dispatcher parked it: a start guard (an open PR or a revoked ' +
+              'credential) held it on every tick with no run.'
+            : 'The worker reported a dependency it must wait on.',
   blockReason: 'Block kind',
   blockRecurrences: 'Block recurrences',
   blockRecurrencesTip: 'Times this task re-blocked for the same reason after a human unblock.',
@@ -592,7 +595,10 @@ const ja: KanbanMessages = {
         ? 'ワーカーが越えられない能力の壁に当たりました。'
         : kind === 'transient'
           ? 'ワーカーが一時的なエラーで失敗しました。'
-          : 'ワーカーが待機すべき依存関係を報告しました。',
+          : kind === 'respawn_guard_exhausted'
+            ? 'ディスパッチャーが保留しました。開始ガード（未処理の PR や失効した認証情報）が'
+              + '実行なしで毎回ブロックしました。'
+            : 'ワーカーが待機すべき依存関係を報告しました。',
   blockReason: 'ブロック種別',
   blockRecurrences: 'ブロック回数',
   blockRecurrencesTip: '人間がブロック解除した後、同じ理由で再ブロックされた回数。',
@@ -822,7 +828,10 @@ const zh: KanbanMessages = {
         ? '工作单元遇到了无法逾越的能力限制。'
         : kind === 'transient'
           ? '工作单元因临时性错误失败。'
-          : '工作单元报告了需要等待的依赖。',
+          : kind === 'respawn_guard_exhausted'
+            ? '调度器已将其搁置：启动守卫（未合并的 PR 或失效的凭据）在没有运行的情况下'
+              + '反复阻止了它。'
+            : '工作单元报告了需要等待的依赖。',
   blockReason: '阻塞类型',
   blockRecurrences: '阻塞次数',
   blockRecurrencesTip: '人工解除阻塞后，该任务因同一原因再次阻塞的次数。',
@@ -1050,7 +1059,10 @@ const zhHant: KanbanMessages = {
         ? '工作單元遇到了無法跨越的能力限制。'
         : kind === 'transient'
           ? '工作單元因暫時性錯誤失敗。'
-          : '工作單元回報了需要等待的相依關係。',
+          : kind === 'respawn_guard_exhausted'
+            ? '調度器已將其擱置：啟動守衛（未合併的 PR 或失效的憑證）在沒有執行的情況下'
+              + '反覆阻擋了它。'
+            : '工作單元回報了需要等待的相依關係。',
   blockReason: '封鎖類型',
   blockRecurrences: '封鎖次數',
   blockRecurrencesTip: '人工解除封鎖後，該任務因同一原因再次封鎖的次數。',

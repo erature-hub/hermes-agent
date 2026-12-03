@@ -591,6 +591,72 @@ def _rule_running_with_open_parents(task, events, runs, now, cfg) -> list[Diagno
     )]
 
 
+def _rule_respawn_guard_exhausted(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """A card the DISPATCHER parked because the respawn guard held it to its cap.
+
+    Deliberately distinct from ``_rule_stuck_in_blocked`` in the two things the
+    operator needs: it fires immediately (no 24 h wait) and it names the hold and
+    the underlying failure, because a guarded card never ran and so has no run
+    error of its own. Silence is the defect this replaces — one card accumulated
+    1,068 ``respawn_guarded`` rows and the cause had to be read out of that log.
+    """
+    if _task_field(task, "status") not in {"blocked", "triage"}:
+        return []
+    from hermes_cli import kanban_respawn_guard as krg
+
+    if _task_field(task, "block_kind") != krg.BLOCK_KIND:
+        return []
+    blocked = [ev for ev in events if _event_kind(ev) == "blocked"]
+    if not blocked:
+        return []
+    blocked_ts = _event_ts(blocked[-1])
+    # A comment or unblock AFTER the park means a human already picked it up.
+    # Decided in arrival order, not by timestamp: a comment landing in the same
+    # second as the block still ends the diagnostic (`blocked_ts` is too coarse).
+    last_block = max(i for i, ev in enumerate(events) if _event_kind(ev) == "blocked")
+    if any(_event_kind(ev) in {"commented", "unblocked"} for ev in events[last_block + 1:]):
+        return []
+
+    guard = [ev for ev in events if _event_kind(ev) == "respawn_guarded"]
+    hold_payload = _parse_payload(guard[-1]) if guard else {}
+    hold = str(hold_payload.get("reason") or "") or "an unreleasable hold"
+    cap = _positive_int(hold_payload.get("cap"), krg.GUARD_STRIKE_CAP)
+    err = _error_snippet(_task_field(task, "last_failure_error"))
+    task_id = str(_task_field(task, "id") or "")
+    detail = (
+        f"The dispatcher held this card for {cap}+ consecutive ticks on ``{hold}`` — no run, "
+        f"no claim, no comment — and nothing on the board releases that hold by itself, so it "
+        f"was parked here instead of being re-checked every dispatch tick. "
+    )
+    detail += (f"Underlying failure: {err}" if err
+               else "No failure is recorded on the card: it never got as far as running.")
+    if hold == "active_pr":
+        detail += (" An open PR URL is in the card's comments: hand the card to the profile that "
+                   "should work THAT PR (reassign), or unblock once the duplicate-work risk is gone.")
+    elif hold == "blocker_auth":
+        detail += " Fix the credential/quota wall named above, then unblock."
+    payload = {"guard_reason": hold, "cap": cap, "blocked_at": blocked_ts,
+               "last_failure_error": err[:200]}
+    actions: list[DiagnosticAction] = []
+    if hold == "active_pr":
+        actions.append(DiagnosticAction(
+            kind="reassign", label="Reassign to the profile that should work the open PR",
+            payload={"current_assignee": _task_field(task, "assignee")}, suggested=True))
+        actions.append(_cli_hint(f"Or release it: hermes kanban unblock {task_id}",
+                                 f"hermes kanban unblock {task_id}"))
+    else:
+        actions.append(_cli_hint(f"Release it once the cause is fixed: hermes kanban unblock {task_id}",
+                                 f"hermes kanban unblock {task_id}", suggested=True))
+    actions.append(_log_hint_action(task_id))
+    return [Diagnostic(
+        kind="respawn_guard_exhausted", severity="error",
+        title=f"Parked: the respawn guard held it {cap}+ ticks on {hold}",
+        detail=detail, actions=actions,
+        first_seen_at=blocked_ts or now, last_seen_at=blocked_ts or now, count=max(cap, 1),
+        data=payload,
+    )]
+
+
 def _rule_stuck_in_blocked(task, events, runs, now, cfg) -> list[Diagnostic]:
     """Blocked for >= cfg["blocked_stale_hours"] (default 24) with no comment
     or unblock since the last ``blocked`` event."""
@@ -816,6 +882,7 @@ _RULES: list[RuleFn] = [
     _rule_repeated_crashes,
     _rule_review_dependency_deadlock,
     _rule_running_with_open_parents,
+    _rule_respawn_guard_exhausted,
     _rule_stuck_in_blocked,
     _rule_block_unblock_cycling,
     _rule_stranded_in_ready,
