@@ -13,10 +13,13 @@ never runs.
 
 What this module enforces:
 
-* **One row per (card, reason) per streak.** A repeat is written only when
-  something else happened on the card since the last guarded tick (a claim, a
-  comment, a reassign, a block) — the rule ``skipped_nonspawnable`` already
-  follows, so 1,068 rows become 1.
+* **One row per (card, reason) until the card changes.** A repeat is written
+  only when something else happened on the card since the last guarded tick (a
+  claim, a comment, a reassign, a block) or the hold itself changed — the rule
+  ``skipped_nonspawnable`` already follows, so 1,068 rows become 1. Aging out is
+  NOT a change: a review-lane hold can never be parked, so keying the row on a
+  streak restart would re-arm it every window for as long as nobody touches the
+  card (measured: 92 rows in 24 h at the shipped cadence).
 * **A SPACING reason is never escalated.** ``infrastructure_cooldown``,
   ``rate_limit_cooldown`` and ``recent_success`` all release on their own timer, so
   a card waiting one out must not need a human before it may run again.
@@ -129,9 +132,10 @@ def note_guarded_tick(
 ) -> GuardedTick:
     """Count one guarded tick for ``task_id``; block the card at the cap.
 
-    Writes the ``respawn_guarded`` event only on the first tick of a streak, and
-    after ``cap`` consecutive ticks on a STRUCTURAL reason transitions the card to
-    ``blocked`` (``block_kind='respawn_guard_exhausted'``) with the underlying
+    Writes the ``respawn_guarded`` event only when the hold is new to the card or
+    the card moved since the last guarded tick. After ``cap`` consecutive ticks on
+    a STRUCTURAL reason it transitions the card to ``blocked``
+    (``block_kind='respawn_guard_exhausted'``) with the underlying
     ``last_failure_error`` named in the block reason. ``escalated`` is True only
     when that transition actually happened — a card ``block_task`` cannot park
     (a ``review`` card, or one another tick claimed first) reports False and keeps
@@ -140,36 +144,53 @@ def note_guarded_tick(
     now_ts = int(now if now is not None else time.time())
     with _kb.write_txn(conn):
         ensure_schema(conn)
-        window_start, strikes = _advance_streak(conn, task_id, reason, now_ts)
-        event_written = strikes == 1
-        if event_written:
+        streak = _advance_streak(conn, task_id, reason, now_ts)
+        if streak.event_due:
             _kb._append_event(
                 conn, task_id, "respawn_guarded",
-                {"reason": reason, "strikes": strikes, "cap": cap, "window_start": window_start},
+                {"reason": reason, "strikes": streak.strikes, "cap": cap,
+                 "window_start": streak.window_start},
             )
-        pending = _pending_escalation(conn, task_id, reason, strikes, cap)
-        _write_state(conn, task_id, reason, strikes, window_start, now_ts)
-    if pending and _escalate(conn, task_id, reason, strikes, cap):
+        pending = _pending_escalation(conn, task_id, reason, streak.strikes, cap)
+        _write_state(conn, task_id, reason, streak.strikes, streak.window_start, now_ts)
+    if pending and _escalate(conn, task_id, reason, streak.strikes, cap):
         _mark_escalated(conn, task_id, now_ts)
-        return GuardedTick(reason, strikes, cap, event_written, True)
-    return GuardedTick(reason, strikes, cap, event_written, False)
+        return GuardedTick(reason, streak.strikes, cap, streak.event_due, True)
+    return GuardedTick(reason, streak.strikes, cap, streak.event_due, False)
+
+
+@dataclass(frozen=True)
+class _Streak:
+    """Where one guarded tick sits in the card's hold."""
+
+    window_start: int
+    strikes: int
+    #: True when this tick owes the operator a row: a first hold, a changed reason,
+    #: or a card that moved since the last guarded tick. Deliberately NOT
+    #: ``strikes == 1`` — see ``_advance_streak``.
+    event_due: bool
 
 
 def _advance_streak(
     conn: sqlite3.Connection, task_id: str, reason: str, now_ts: int,
-) -> tuple[int, int]:
-    """``(window_start, strikes)`` for this tick: continue the streak or start one."""
+) -> _Streak:
+    """This tick's place in the streak, and whether it owes the operator a row.
+
+    The row is keyed on ``(reason, watermark)``: something must have CHANGED for a
+    repeat. ``GUARD_STRIKE_WINDOW_SECONDS`` still bounds the strike COUNT (a
+    dispatcher that was stopped for a while was not guarding anything), but an
+    aged-out streak on an unchanged card writes nothing — the time bound restarts
+    the park attempt alone, because parking is the only thing a stale streak
+    affects.
+    """
     row = read_guard_state(conn, task_id)
     if row is None:
-        return now_ts, 1
-    continued = (
-        row["reason"] == reason
-        and (now_ts - int(row["window_start"])) <= GUARD_STRIKE_WINDOW_SECONDS
-        and not _moved_since(conn, task_id, int(row["watermark"]))
-    )
-    if not continued:
-        return now_ts, 1
-    return int(row["window_start"]), int(row["strikes"]) + 1
+        return _Streak(now_ts, 1, True)
+    if row["reason"] != reason or _moved_since(conn, task_id, int(row["watermark"])):
+        return _Streak(now_ts, 1, True)
+    if (now_ts - int(row["window_start"])) <= GUARD_STRIKE_WINDOW_SECONDS:
+        return _Streak(int(row["window_start"]), int(row["strikes"]) + 1, False)
+    return _Streak(now_ts, 1, False)
 
 
 def _moved_since(conn: sqlite3.Connection, task_id: str, watermark: int) -> bool:

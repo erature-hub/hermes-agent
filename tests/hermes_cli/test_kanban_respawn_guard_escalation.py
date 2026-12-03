@@ -94,6 +94,61 @@ def test_guard_keeps_ticking_but_writes_nothing_after_the_first_row(board):
     assert _kinds(board, tid).count("respawn_guarded") == 1
 
 
+def _review_card(conn) -> str:
+    """A card in the review lane — a status ``block_task`` never parks."""
+    tid = kb.create_task(conn, title="review card", assignee="worker")
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (tid,))
+    return tid
+
+
+def test_a_day_of_ticks_on_a_never_parked_hold_writes_one_row(board):
+    """The review lane is where an aged-out streak used to re-arm the row forever.
+
+    ``review_dispatch`` defaults on, a review-lane hold is ``blocker_auth``, and
+    ``_escalate`` only parks ``ready``/``running`` — so the streak can never end by
+    parking. Keying the row on the first tick of a streak re-armed it every
+    ``GUARD_STRIKE_WINDOW_SECONDS``: 92 rows over 24 h at the shipped 45 s cadence.
+    """
+    tid = _review_card(board)
+    start = 1_700_000_000
+    for tick in range(24 * 60 * 60 // 45):  # 24 h at the shipped cadence
+        krg.note_guarded_tick(board, tid, "blocker_auth", now=start + tick * 45)
+
+    task = kb.get_task(board, tid)
+    assert _kinds(board, tid).count("respawn_guarded") == 1
+    assert task.status == "review"
+    assert task.block_kind is None
+
+
+def test_a_streak_that_only_aged_out_writes_no_second_row(board):
+    """Crossing the strike window with NOTHING moving on the card is not news.
+
+    The window may still restart the strike COUNT (the park attempt is the only
+    thing it affects), but the event write is keyed on ``(reason, watermark)``.
+    """
+    tid = _review_card(board)
+    start = 1_700_000_000
+    window = krg.GUARD_STRIKE_WINDOW_SECONDS
+    for offset in (0, 45, window + 60, window * 2 + 120):
+        krg.note_guarded_tick(board, tid, "blocker_auth", now=start + offset)
+        assert _kinds(board, tid).count("respawn_guarded") == 1, offset
+
+    task = kb.get_task(board, tid)
+    assert task.status == "review"
+
+
+def test_a_changed_reason_still_re_arms_the_row(board):
+    """The dedupe is per (card, reason): a different hold is different information."""
+    tid = _review_card(board)
+    start = 1_700_000_000
+    krg.note_guarded_tick(board, tid, "blocker_auth", now=start)
+    krg.note_guarded_tick(board, tid, "blocker_auth", now=start + 45)
+    krg.note_guarded_tick(board, tid, "active_pr", now=start + 90)
+
+    assert _kinds(board, tid).count("respawn_guarded") == 2
+
+
 def test_a_card_that_recovers_before_the_cap_is_untouched(board):
     """Two guarded ticks then the hold lifts: it must spawn, not be parked."""
     tid = _card(board)

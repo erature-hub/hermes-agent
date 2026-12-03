@@ -2164,9 +2164,9 @@ def _dispatch_lane_task(
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
-        # ONE row per (card, reason) per streak, then a typed block at the cap: the
-        # event alone never releases a STRUCTURAL hold, so a crash-looping card wrote a
-        # row per tick for 131 h (see kanban_respawn_guard). ``dry_run`` writes nothing.
+        # ONE row per (card, reason) until the card changes, then a typed block at the
+        # cap: the event alone never releases a STRUCTURAL hold, so a crash-looping card
+        # wrote a row per tick for 131 h (see kanban_respawn_guard). A dry run writes none.
         if not dry_run:
             tick = _krrg.note_guarded_tick(conn, task_id, guard_reason)
             if tick.escalated:
