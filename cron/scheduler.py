@@ -1,4 +1,4 @@
-# health: allow FILE_LINES -- security fix for #82010: distinguish an explicitly-empty toolset allowlist (fail closed, nothing allowed) from an absent one (no restriction); the added lines are minimal fail-closed branches at this existing chokepoint. Also #141468: match the `mcp-<server>` toolset spelling so a narrow job's MCP allowlist is not widened into every enabled server — a minimal branch at the same chokepoint.
+# health: allow FILE_LINES -- security fix for #82010: distinguish an explicitly-empty toolset allowlist (fail closed, nothing allowed) from an absent one (no restriction); the added lines are minimal fail-closed branches at this existing chokepoint. Also #141468: match the `mcp-<server>` toolset spelling so a narrow job's MCP allowlist is not widened into every enabled server — a minimal branch at the same chokepoint. Also cron terminal booking: a tool-guardrail halt and the per-job `max_runtime_seconds` cap must fail the fire instead of booking `cron_complete`/`ok`; the logic lives in `cron/run_termination.py` and only its calls sit here (wait loop, result seam, session finalize, failure copy).
 """Cron job scheduler: tick() runs due jobs (gateway calls it every 60s from a background thread).
 A file lock (~/.hermes/cron/.tick.lock) keeps overlapping processes to one tick at a time.
 """
@@ -43,6 +43,7 @@ from cron.worker_bootstrap import WORKER_MARKER, finish_worker_boot
 from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_cli.observability.shared_metrics_gateway import note_cron_execution, note_cron_skipped
 from cron.env_settings import cron_env_setting
+from cron import run_termination
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import (
     load_config, load_config_readonly)
@@ -284,6 +285,13 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     # provider and the operator debugged the wrong system).
     if re.search(r"idle for \d+s\s*\(limit \d+s\)", lower):
         return inactivity_notice(job_name, job_id)
+
+    # Terminal conditions this scheduler imposes on the job itself — a tool-guardrail halt or the
+    # job's own max_runtime_seconds cap. Job-local by construction, so (like the inactivity branch
+    # above) they must be recognised before the provider classifier can blame the model service.
+    _terminal_notice = run_termination.failure_notice(job_name, job_id, text)
+    if _terminal_notice is not None:
+        return _terminal_notice
 
     # no_agent jobs never reach a model, so provider errors are structurally impossible for them:
     # gate on job MODE before classifying, or a script's own wording ("429", "timed out") would
@@ -1942,9 +1950,14 @@ def _run_agent_with_watchdog(
     worker_state: Optional[dict] = None,
 ) -> dict:
     """Run ``agent.run_conversation`` on a worker thread under the inactivity (not wall-clock)
-    watchdog: default 600s, override HERMES_CRON_TIMEOUT, 0 = unlimited."""
+    watchdog: default 600s, override HERMES_CRON_TIMEOUT, 0 = unlimited. A job's own
+    ``max_runtime_seconds`` (when set) additionally caps the whole fire on the wall clock."""
     _cron_timeout = _cron_inactivity_seconds()
     _cron_inactivity_limit = _cron_timeout if _cron_timeout > 0 else None
+    # Per-job wall-clock budget (cron/run_termination.py). Unlike the inactivity limit this is a
+    # CAP on the whole fire, not on silence: a job that keeps working past its declared
+    # max_runtime_seconds is stopped and booked as a failure.
+    _runtime_cap = run_termination.runtime_cap(job)
     _POLL_INTERVAL = 5.0
     # Heartbeat the one-shot run_claim while alive: without it a long run looks like a dead owner
     # and gets re-dispatched / stale-removed out from under the live run.
@@ -2023,17 +2036,22 @@ def _run_agent_with_watchdog(
             # loop / hung ``get_activity_summary`` on this thread can no longer keep the 600s inactivity
             # limit from firing (#94285).
             _watch_thread.start()
-        if _cron_inactivity_limit is None and not _is_oneshot and cancel_event is None:
+        if (_cron_inactivity_limit is None and _runtime_cap is None
+                and not _is_oneshot and cancel_event is None):
             result = _cron_future.result()
         else:
             result = None
             while True:
-                done, _ = concurrent.futures.wait({_cron_future}, timeout=_POLL_INTERVAL)
+                _wait_s = (_runtime_cap.wait_timeout(_POLL_INTERVAL)
+                           if _runtime_cap is not None else _POLL_INTERVAL)
+                done, _ = concurrent.futures.wait({_cron_future}, timeout=_wait_s)
                 if done:
                     _abort_if_fire_claim_lost()
                     result = _cron_future.result()
                     break
                 if _inactivity_timeout:
+                    break
+                if _runtime_cap is not None and _runtime_cap.expired():
                     break
                 _abort_if_fire_claim_lost()
                 _heartbeat_run_claim_if_due()
@@ -2047,6 +2065,9 @@ def _run_agent_with_watchdog(
 
     if _inactivity_timeout:
         _raise_inactivity_timeout(agent, job_name, _cron_inactivity_limit)
+
+    if _runtime_cap is not None:
+        _runtime_cap.raise_if_expired(agent, job_name, _cron_future)
 
     if not isinstance(result, dict):
         raise RuntimeError(
@@ -2188,6 +2209,9 @@ def _finalize_cron_session(session_db, agent, job_id: str, job_name: str, cron_s
                 job_id, _lifecycle, _end_reason)
     except (Exception, KeyboardInterrupt) as e:
         logger.debug("Job '%s': session lifecycle classification failed: %s", job_id, e)
+    # A run this scheduler stopped (guardrail halt / max_runtime_seconds) names its own reason: the
+    # classifier only sees "last row is assistant text", which a stall prompt satisfies.
+    _end_reason = run_termination.end_reason(agent, _end_reason)
     # Stamp the job's workdir on the row BEFORE end_session (title-write ordering, #50536): the
     # sidebar groups by cwd prefix and nothing else writes a cron row's cwd (#108205).
     if workdir:
@@ -2612,6 +2636,9 @@ def run_job(
         result = _run_agent_with_watchdog(
             agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
             worker_state=_worker_state)
+        # A tool-guardrail halt ends the turn with an interactive "send continue" prompt, which is a
+        # plain assistant row: without this the fire books as cron_complete/ok (cron/run_termination.py).
+        run_termination.raise_on_guardrail_halt(result, agent)
         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
