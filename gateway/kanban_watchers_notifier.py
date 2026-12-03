@@ -834,7 +834,19 @@ class _KanbanNotification:
                 for self.synth, self.wake_diagnostic, self.wake_kinds in wake_payloads:
                     await self.wake()
                 self.clear_failures()
-            except WakeNotAccepted:
+            except WakeNotAccepted as _wake_refusal:
+                from gateway.wake import PERMANENT_REFUSAL_REASONS
+                if _wake_refusal.reason in PERMANENT_REFUSAL_REASONS:
+                    # The destination is gone for good (the route holds no session, or the payload is
+                    # invalid), so retrying it on every tick can never deliver: it spends the same
+                    # bounded failure budget a dead chat does and the subscription is dropped with the
+                    # wake that could not land (t_0034d4db — a deleted local session otherwise logged
+                    # a refusal every 5 s forever). A transient refusal (a restart's after-turn wait, a
+                    # full FIFO) is not a dead destination and keeps waiting it out below.
+                    await self._wake_failed(
+                        "kanban notifier: wake refused for good for %s (attempt %d/%d): %s",
+                        _wake_refusal)
+                    return
                 # Startup / full queue is not a dead destination. Keep the durable
                 # subscription alive regardless of how long admission takes.
                 await self.rewind()

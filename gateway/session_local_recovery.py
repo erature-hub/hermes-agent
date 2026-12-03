@@ -8,7 +8,7 @@ from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource, _session_key_namespace
 from gateway.session_contract import SessionRef
 from gateway.session_persistence import authority_persistence
-from persistence.authority.bindings import local_session_id
+from persistence.authority.bindings import RECEIPT_ABSENT, RECEIPT_FIELD, local_session_id
 from persistence.core.errors import AuthorityRefusal
 
 # Every pre-multiplex standalone gateway wrote its local receipts under the default namespace,
@@ -75,6 +75,37 @@ class _ReceiptRefused(AuthorityRefusal):
 
 class _CatchUpPending(AuthorityRefusal):
     """The receipt's compression catch-up is committing in a worker; this restore is refused."""
+
+
+def _absent_receipt(exc):
+    """*exc* says the store holds NO creation receipt for the id at all: the session was deleted or
+    never committed. Permanent, unlike a receipt that failed a check, so a caller drops the
+    destination instead of retrying it (``persistence.authority.bindings.RECEIPT_FIELD``)."""
+    return isinstance(exc, AuthorityRefusal) and (exc.field, exc.detail) == (RECEIPT_FIELD, RECEIPT_ABSENT)
+
+
+def _receipt_stored(authority, sid):
+    """Whether *sid* still has a creation receipt on this authority's store. Any other refusal (a
+    corrupt receipt, an unavailable store) answers True: those are faults to retry, not absences."""
+    try:
+        authority_persistence(authority).bindings.receipt(sid)
+    except AuthorityRefusal as exc:
+        return not _absent_receipt(exc)
+    return True
+
+
+def local_destination_gone(runner, source):
+    """True when *source* names a LOCAL session that is neither live nor receipted on this host: a
+    delivery to it can never be admitted, now or after any number of retries (the session was
+    deleted, or its creation never committed). False for a non-local source, a live session and a
+    receipted one, so only a proven-dead destination is reported as permanent."""
+    if getattr(source, 'platform', None) != Platform.LOCAL:
+        return False
+    from gateway.session_authorities import active_authority
+    authority = active_authority(runner)
+    if authority is None or source.chat_id in authority.sessions:
+        return False
+    return not _receipt_stored(authority, source.chat_id)
 
 
 def _stored_receipt(authority, sid):
@@ -228,7 +259,15 @@ def prepare_local_session(authority, sid, *, catch_up=True):
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         # The client only sees the bounded code: gateway.log names the check that refused (#140099).
-        logging.getLogger(__name__).warning('Local session %s receipt refused: %s', sid, _refused_check(exc))
+        # An ABSENT receipt is not a refusal: the session was deleted or never committed, so there is
+        # no receipt to check and no retry can change the answer. Logging it as one put ~12 warnings a
+        # minute in errors.log for every delivery to a deleted local session (t_0034d4db), so absence
+        # gets one plain line and its own typed outcome for the caller (``_ReceiptRefused.field``).
+        if _absent_receipt(exc):
+            logging.getLogger(__name__).info(
+                'Local session %s has no stored creation receipt (session gone); not restorable', sid)
+        else:
+            logging.getLogger(__name__).warning('Local session %s receipt refused: %s', sid, _refused_check(exc))
         if isinstance(exc, AuthorityRefusal):
             raise _ReceiptRefused(exc.reason, field=exc.field, detail=exc.detail) from exc
         raise _ReceiptRefused('storage_unavailable') from exc
@@ -485,14 +524,24 @@ def reset_local_session(store, old_entry, session_id, now, display_name):
 def restore_completion_route(runner, session_key):
     """Background work that outlived its local session reports after a restart: boot left that ended
     session unrestored, so restore it first, as ``authorize`` does on a viewer's first touch, and its
-    completion is noted on it as before. Anything else is left to the delivery's own checks."""
+    completion is noted on it as before. Anything else is left to the delivery's own checks.
+
+    Returns False once the local session is gone for good (no creation receipt: deleted, or never
+    committed), so the caller treats the destination as permanently undeliverable instead of asking
+    again on every tick. A receipt that fails a check is still a refusal worth retrying."""
     from gateway.run import _parse_session_key
     from gateway.session_authorities import active_authority
     authority, parsed = active_authority(runner), _parse_session_key(session_key) or {}
     if authority is None or parsed.get('platform') != Platform.LOCAL.value or parsed['chat_id'] in authority.sessions:
-        return
-    with contextlib.suppress(AuthorityRefusal):
+        return True
+    try:
         restore_local_session(authority, parsed['chat_id'])
+    except (_ReceiptRefused, _CatchUpPending) as exc:
+        # The restore already logged which check said so (or handed its catch-up to a worker).
+        return not _absent_receipt(exc)
+    except AuthorityRefusal:
+        pass
+    return True
 
 
 def _messaging_lanes():

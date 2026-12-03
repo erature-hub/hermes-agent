@@ -42,6 +42,17 @@ __all__ = [
 
 _LEGACY_CRON_RUN_ID = re.compile(r"^cron_(.+)_\d{8}_\d{6}$")
 
+# The ``field``/``detail`` a receipt refusal names when the store holds NO creation receipt for the
+# id at all (``RECEIPT_FIELD`` + ``RECEIPT_ABSENT``). Absence is not corruption: the session was
+# deleted or never committed, so nothing can restore it and no retry will change the answer, while a
+# receipt that does not decode (``RECEIPT_UNDECODABLE``) faults the store. The wire code stays
+# ``storage_unavailable`` for both -- that is this interface's contract -- so a caller that must tell
+# "gone for good" from "back off and retry" reads ``field``/``detail`` instead of the reason
+# (gateway/wake.py's ``PERMANENT_REFUSAL_REASONS`` draws the same line for delivery refusals).
+RECEIPT_FIELD = "receipt"
+RECEIPT_ABSENT = "absent"
+RECEIPT_UNDECODABLE = "undecodable"
+
 
 def local_session_id(profile_id: str, principal_id: str, request_id: str) -> SessionId:
     """The id a bound local session must carry: ``"local-"`` plus the sha256 hex of the compact JSON array ``[profile_id, principal_id, request_id]`` (``gateway/session_local_recovery.py`` ``local_identity``). A receipt whose session id is not this derivation of its stored profile and owner/request identity fails :meth:`SessionBindingRepository.validate_lineage`."""
@@ -290,7 +301,7 @@ class SessionBindingRepository(Protocol):
         ...
 
     def receipt(self, session_id: SessionId) -> SessionBinding:
-        """The stored creation receipt; no receipt, an undecodable one or one that is not an object is ``storage_unavailable``. The identity is not checked against the addressed id."""
+        """The stored creation receipt; no receipt, an undecodable one or one that is not an object is ``storage_unavailable``. An absent receipt names itself (``field='receipt'``, ``detail='absent'``) and an undecodable one ``detail='undecodable'``, so a caller that retries can tell a deleted session from a store fault. The identity is not checked against the addressed id."""
         ...
 
     def local_session_ids(self) -> list[SessionId]:
