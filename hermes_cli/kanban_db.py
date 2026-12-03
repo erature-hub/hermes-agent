@@ -108,14 +108,14 @@ def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
 VALID_INITIAL_STATUSES = {"running", "blocked"}
 
 # Typed block reasons (routing in ``_route_block``); ``None`` = legacy un-typed.
-VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
+VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient", "respawn_guard_exhausted"}
 
 # The subset of ``VALID_BLOCK_KINDS`` that means a HUMAN is holding the card.
 # ``dependency`` is deliberately absent: it is the lane that waits for parents,
 # and it MUST stay promotable the moment they land. ``transient`` is absent
 # too — it is a retryable condition, and its own ``blocked`` event (not the
-# column) is what makes it sticky.
-HUMAN_GATE_BLOCK_KINDS = {"needs_input", "capability"}
+# column) is what makes it sticky; ``respawn_guard_exhausted`` is a gate.
+HUMAN_GATE_BLOCK_KINDS = {"needs_input", "capability", "respawn_guard_exhausted"}
 
 # Same-reason block -> unblock -> re-block cycles before routing to ``triage``.
 # Counts unblock recurrences, NOT dispatcher failures (``DEFAULT_FAILURE_LIMIT``).
@@ -243,7 +243,7 @@ _TICK_ACTIVITY_FIELDS = (
     "spawned", "reclaimed", "promoted", "reconciled_orphans", "reaped_terminal_workers", "crashed", "stale",
     "timed_out", "auto_blocked", "rate_limited", "auto_assigned_default",
     "respawn_guarded", "skipped_per_profile_capped", "skipped_unassigned",
-    "skipped_nonspawnable",
+    "skipped_nonspawnable", "respawn_guard_exhausted",
 )
 
 
