@@ -11,7 +11,7 @@ prefixes are imported from it where each function uses them; the hand-off bodies
 import json
 import time
 
-from persistence.authority.bindings import SessionBinding
+from persistence.authority.bindings import RECEIPT_ABSENT, RECEIPT_FIELD, RECEIPT_UNDECODABLE, SessionBinding
 from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
 from persistence.core.errors import AuthorityRefusal
 from persistence.core.identity import SessionId
@@ -116,18 +116,25 @@ def release_handed_off_receipts(holder, *, epoch, lanes):
 
 
 def local_receipt(holder, session_id):
+    """The stored creation receipt, naming a receipt that is absent or unreadable as such.
+
+    A session deleted (or never committed) leaves no receipt at all: that is ``RECEIPT_ABSENT``, a
+    permanent answer no retry changes. A receipt that does not decode is corruption
+    (``RECEIPT_UNDECODABLE``). Both keep this interface's wire code, ``storage_unavailable``; the
+    caller reads ``field``/``detail`` when it must decide between dropping a destination for good and
+    backing off a store fault (see ``persistence.authority.bindings.RECEIPT_FIELD``)."""
     from ..conversation._store.local import POLICY_PREFIX
     with holder._read_ctx() as conn:
         row = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
     if row is None:
-        raise AuthorityRefusal('storage_unavailable')
+        raise AuthorityRefusal('storage_unavailable', field=RECEIPT_FIELD, detail=RECEIPT_ABSENT)
     try:
         value = json.loads(row[0])
         if not isinstance(value, dict):
             raise ValueError('invalid receipt')
         return value
     except (TypeError, ValueError) as exc:
-        raise AuthorityRefusal('storage_unavailable') from exc
+        raise AuthorityRefusal('storage_unavailable', field=RECEIPT_FIELD, detail=RECEIPT_UNDECODABLE) from exc
 
 
 def binding_record(receipt):

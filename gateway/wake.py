@@ -141,7 +141,9 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
     delivered in-process under the caller's profile scope (see ``_self_post_chat_completion``).
     ``display_text`` (collapsed to one line of at most 200 characters; blank means none) becomes the
     card on a LOCAL source's authority-admitted wake, which an idle classic CLI needs to open the turn.
-    Raises on failure so the caller can rewind/retry."""
+    Raises on failure so the caller can rewind/retry — with ``reason='not_found'`` when the LOCAL
+    destination is gone for good (no session, no receipt), which a producer drops instead of
+    retrying, as ``PERMANENT_REFUSAL_REASONS`` defines."""
     if adapter_supports_push(adapter):
         if source is None:
             raise ValueError("deliver_wake: push-capable adapter requires a SessionSource")
@@ -155,8 +157,17 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
                 if await admit_route_wake(runner, adapter, source, text, "kanban-wake",
                                           category | _local_receipt(source, display_text)):
                     return  # committed to the session FIFO: never interrupts the admitted turn
+                from gateway.session_local_recovery import local_destination_gone
+                gone = local_destination_gone(runner, source)
             except AuthorityRefusal as exc:
                 raise WakeNotAccepted(str(exc), reason=exc.reason) from exc
+            if gone:
+                # Nothing admitted the wake and nothing ever can: the local session's creation receipt
+                # is gone, so this destination was deleted (or never committed). Say so as the final
+                # refusal the producer already knows how to drop, rather than letting it retry a dead
+                # session every tick forever (t_0034d4db).
+                raise WakeNotAccepted(f"local session {source.chat_id} has no stored creation receipt",
+                                      reason="not_found")
         synth_event = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=True,
                                    metadata={"notification_category": notification_category})
         await admit_internal_event(adapter, synth_event)
