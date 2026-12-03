@@ -82,7 +82,13 @@ _TASK_ID = _arg("task_id")
 _TASK_IDS = _arg("task_ids", nargs="+")
 _SLUG = _arg("slug")
 _TENANT = _arg("--tenant", help="Tenant namespace")
-_PRIORITY = _arg("--priority", type=int, default=0, help="Priority tiebreaker")
+_PRIORITY = _arg(
+    "--priority", type=int, default=0,
+    help=("Dispatcher tiebreaker, 0..=10 ONLY (0-2 low, 3-6 standard, 7-9 medium, "
+          "10 high). Higher starts first when ready cards share an assignee. "
+          "It is not an importance or severity score — Anvil derives those. "
+          "Values outside 0..=10 are clamped into the band and recorded."),
+)
 _RECLAIM_REASON = _reason("Human-readable reason (recorded on the reclaimed event)")
 _NOTIFY_TARGET = (
     _arg("--platform", required=True),
@@ -308,7 +314,9 @@ _SPECS = [
         _TASK_ID,
         _arg("--title", help="Replace the task title"),
         _arg("--body", help="Replace the task body"),
-        _arg("--priority", type=int, help="Replace the task priority"),
+        _arg("--priority", type=int,
+             help="Replace the task priority (0..=10, same band as create; "
+                  "out-of-band values are clamped and recorded)"),
         _arg("--result", help="Backfilled task result text for a done task"),
         *_STEP_HANDOFF,
     ], help="Edit task fields or recovery fields on an already-completed task"),

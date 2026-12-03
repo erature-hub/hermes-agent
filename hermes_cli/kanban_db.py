@@ -122,6 +122,53 @@ HUMAN_GATE_BLOCK_KINDS = {"needs_input", "capability"}
 BLOCK_RECURRENCE_LIMIT = 2
 VALID_WORKSPACE_KINDS = {"scratch", "worktree", "dir"}
 
+# --- The one documented priority band -------------------------------------
+#
+# ``tasks.priority`` is a DISPATCHER TIEBREAKER, not a ranking of importance.
+# It answers exactly one question — "of two ready cards for the same assignee,
+# which starts first?" (ORDER BY priority DESC, created_at ASC) — and nothing
+# else. Importance and blocking-ness are DERIVED from evidence by Anvil
+# (``severity`` / ``value``); see docs/design/03-budget-axes-and-optimizer.md
+# §5 in the anvil repo. Do not add importance here; it does not survive.
+#
+# The writable band is 0..=10 inclusive, bucketed to match Anvil's value axis
+# so one number means one thing on both sides of the Bridge:
+#
+#   0..2   low       dispatch last — nothing waits on it
+#   3..6   standard  the default — ordinary queued work
+#   7..9   medium    ahead of standard work
+#   10     high      first in line — the TOP OF THE BAND, not "critical"
+#
+# History: 20 further values (13, 20, 40 … 95) were written by hand before the
+# band existed. They are legacy READ data: no migration rewrites them (that
+# would destroy the only record of what anyone meant), every read path still
+# renders them, and any new write outside the band is clamped into it with the
+# requested number recorded on the task's event stream.
+PRIORITY_MIN, PRIORITY_MAX = 0, 10
+
+
+def clamp_priority(priority: Any, *, where: str = "priority") -> tuple:
+    """Bind a requested priority to ``PRIORITY_MIN..=PRIORITY_MAX``.
+
+    Returns ``(applied, requested)``; ``requested`` is ``None`` when the value
+    was already inside the band, so a caller only records a clamp that really
+    happened. Out-of-band integers are clamped rather than rejected: the
+    documented value mapping already collapses 10..95 into ``high``, so
+    clamping loses no documented meaning while a rejection would crash a
+    legacy automation mid-flight. A non-integer is different — we cannot even
+    compare it, so it raises.
+    """
+    if priority is None:
+        return 0, None
+    try:
+        requested = int(priority)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"{where} must be an integer in {PRIORITY_MIN}..={PRIORITY_MAX}, got {priority!r}"
+        ) from None
+    applied = min(max(requested, PRIORITY_MIN), PRIORITY_MAX)
+    return applied, (None if requested == applied else requested)
+
 
 def normalize_reasoning_effort(effort: Optional[str]) -> Optional[str]:
     """``VALID_REASONING_EFFORTS`` or ``"none"`` (thinking off), case-insensitive;
@@ -1209,6 +1256,10 @@ def create_task(
         raise ValueError("title is required")
     if initial_status not in VALID_INITIAL_STATUSES:
         raise ValueError(f"initial_status must be one of {sorted(VALID_INITIAL_STATUSES)}")
+    # A new card can never land outside the documented band (0..=10). The
+    # request is clamped, never silently dropped: an out-of-band number is
+    # recorded so the caller's intent survives the normalisation.
+    priority, priority_requested = clamp_priority(priority)
     # A project-scoped board anchors every new task to its project's repo
     # (deterministic worktree + branch) without each surface repeating it.
     # An explicit ``scratch`` (or ``project_id=""``) is a request for no project:
@@ -1314,8 +1365,22 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        "priority": priority,
                     },
                 )
+                if priority_requested is not None:
+                    # The band bounded the write; the number that was asked for
+                    # is a historical fact and stays on the record.
+                    _append_event(
+                        conn,
+                        task_id,
+                        "priority_normalized",
+                        {
+                            "requested": priority_requested,
+                            "applied": priority,
+                            "band": [PRIORITY_MIN, PRIORITY_MAX],
+                        },
+                    )
                 if task_status == "blocked":
                     _append_event(
                         conn,
@@ -3114,6 +3179,11 @@ def edit_task(
     metadata: Optional[dict] = None, board: Optional[str] = None,
 ) -> bool:
     """Edit task fields, optionally backfilling a completed task's result."""
+    # ``None`` means "not sent". A sent priority is bound to the documented
+    # band; the request is kept on the reprioritized event when it was clamped.
+    priority_requested = None
+    if priority is not None:
+        priority, priority_requested = clamp_priority(priority)
     changed_fields = [
         field for field, value in (("title", title), ("body", body), ("priority", priority))
         if value is not None
@@ -3139,7 +3209,11 @@ def edit_task(
             (*params, task_id),
         )
         if priority is not None:
-            _append_event(conn, task_id, "reprioritized", {"priority": priority})
+            payload = {"priority": priority}
+            if priority_requested is not None:
+                payload["requested"] = priority_requested
+                payload["band"] = [PRIORITY_MIN, PRIORITY_MAX]
+            _append_event(conn, task_id, "reprioritized", payload)
         if result is None:
             non_priority_fields = [field for field in changed_fields if field != "priority"]
             if non_priority_fields:
