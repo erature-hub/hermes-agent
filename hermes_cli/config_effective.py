@@ -59,7 +59,21 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
     last-good state); otherwise the last successfully parsed user file — in-process first, then
     the newest ``backups/config/*.good.*`` copy — is served through the same pipeline, so a
     mid-edit torn write never silently drops user overrides (same contract as ``load_config``).
-    Cached on the user + managed file signatures and the values of every referenced env var."""
+    Cached on the user + managed file signatures and the values of every referenced env var.
+
+    ``${env:VAR}`` refs resolve against the home that owns *config_path* (``_config_read_home``),
+    not against this process's environment: the gateway reads every served profile's file this way,
+    and a multiplexed host keeps profile credentials out of ``os.environ`` on purpose."""
+    try:
+        read_home: Optional[Path] = (Path(config_path).parent if config_path is not None
+                                     else _config.get_config_path().parent)
+    except Exception:  # health: allow BLE001 -- home resolution must not break a config read
+        read_home = None
+    with _config._config_read_home(read_home):
+        return _load_user_config_effective_scoped(config_path, fail_closed=fail_closed)
+
+
+def _load_user_config_effective_scoped(config_path: Optional[Path] = None, *, fail_closed: bool = False) -> dict[str, Any]:
     from agent.safe_worker_policy import worker_config_snapshot
 
     # A frozen-policy worker is detached from the profile's files: the owner-supplied

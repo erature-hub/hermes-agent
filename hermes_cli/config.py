@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Dict, Any, Literal, Optional, List, Tuple, Set
@@ -1404,6 +1405,93 @@ def _strip_dotted_keys(cfg: dict, dotted_keys: set) -> tuple[dict, set]:
 
 _ENV_REF_RE = re.compile(r"\${([^}]+)}")
 
+# The home whose dotenv layers back the config read in progress. Every read entry point sets it from
+# the path it is reading, because a read of ANOTHER home's ``config.yaml`` — a multiplexed gateway's
+# per-profile scan, ``doctor``, the TUI's cwd lookup — must resolve its ``${env:VAR}`` refs against
+# THAT home's ``.env``. This process's ``os.environ`` cannot answer for it: under
+# ``gateway.multiplex_profiles`` a profile's ``.env`` is deliberately kept OUT of ``os.environ``
+# (credentials resolve through the turn's secret scope), so a key that IS in the profile's ``.env``
+# came back missing on every process-level read of that profile's config.
+_CONFIG_READ_HOME: ContextVar[Optional[Path]] = ContextVar("hermes_config_read_home", default=None)
+
+# Env names this process has already warned about. A config read happens per gateway turn and per
+# reconcile tick, and a multiplexed host reads every served profile, so warning per read produced
+# thousands of identical lines a day per profile — enough to bury the real failure it was reporting.
+_WARNED_MISSING_ENV_REFS: set[str] = set()
+
+# ``<home>/.env`` -> (dotenv layer signature, parsed values): the loader's own layers for that home,
+# so a config ref resolves against the file the "not set" warning names.
+_HOME_DOTENV_CACHE: dict[str, tuple[Any, dict[str, str]]] = {}
+
+
+@contextmanager
+def _config_read_home(home: Optional[os.PathLike]):
+    """Resolve ``${env:VAR}`` refs expanded inside this block against *home*'s dotenv layers."""
+    token = _CONFIG_READ_HOME.set(Path(home) if home is not None else None)
+    try:
+        yield
+    finally:
+        _CONFIG_READ_HOME.reset(token)
+
+
+def _dotenv_layer_signature(home: Path) -> Any:
+    """Signature of the files a dotenv load for *home* reads (its ``.env``, then the managed one)."""
+    layers = [Path(home) / ".env"]
+    try:
+        managed_dir = managed_scope.get_managed_dir()
+    except Exception:  # health: allow BLE001 -- an unreadable policy dir is not a config error
+        managed_dir = None
+    if managed_dir is not None:
+        layers.append(Path(managed_dir) / ".env")
+    signature: list[Any] = []
+    for path in layers:
+        try:
+            st = path.stat()
+            signature.append((str(path), st.st_mtime_ns, st.st_size))
+        except OSError:
+            signature.append((str(path), None, None))
+    return tuple(signature)
+
+
+def _home_dotenv_values(home: Optional[Path]) -> dict[str, str]:
+    """Values a dotenv load for *home* publishes — the layers ``load_hermes_dotenv`` reads for it.
+
+    ``env_loader.resolve_home_dotenv`` is the read-only twin of that load (``${VAR}`` expanded by the
+    loader's own rules), so a config ref and the process environment agree on what the file says.
+    Memoized on the layer signature: this answers once per referenced name, and a gateway reads its
+    config on every turn.
+    """
+    if home is None:
+        return {}
+    try:
+        from hermes_cli.env_loader import resolve_home_dotenv
+    except Exception:  # health: allow BLE001 -- an import cycle must not break every config read
+        return {}
+    key = str(Path(home) / ".env")
+    signature = _dotenv_layer_signature(Path(home))
+    cached = _HOME_DOTENV_CACHE.get(key)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    try:
+        values = dict(resolve_home_dotenv(Path(home)))
+    except Exception:  # health: allow BLE001 -- a torn .env must not break the config read
+        values = {}
+    _HOME_DOTENV_CACHE[key] = (signature, values)
+    return values
+
+
+def _read_home_is_foreign(read_home: Optional[Path]) -> bool:
+    """True when *read_home* is not the home this process was launched with: a per-profile read on a
+    multiplexed host, ``doctor`` reading another profile, the TUI's cwd lookup. That home's own
+    ``.env`` — not this process's environment — is the source of truth for its config refs."""
+    if read_home is None:
+        return False
+    try:
+        from hermes_constants import hermes_home_key
+        return hermes_home_key(read_home) != hermes_home_key(get_process_hermes_home())
+    except Exception:  # health: allow BLE001 -- identity is a refinement, never a read failure
+        return False
+
 
 def _env_ref_lookup(name: str) -> Optional[str]:
     """Resolve the env var behind a ``${VAR}`` / ``${env:VAR}`` ref — plain ``os.environ`` outside
@@ -1414,14 +1502,33 @@ def _env_ref_lookup(name: str) -> Optional[str]:
     multiplexing a miss is a miss, never another profile's ``os.environ`` value (#84079 — every profile
     "had" the default profile's ``${MATRIX_ACCESS_TOKEN}`` and fanned out). Same policy as
     ``gateway.config._getenv`` and ``get_env_value``.
+
+    With NO scope bound, a miss in ``os.environ`` falls through to the dotenv layers of the home whose
+    config is being read (``_CONFIG_READ_HOME``): that is the file the loader consults for that home,
+    and on a multiplexed host it is the only place a profile's credentials live. A FOREIGN home's own
+    ``.env`` wins over this process's environment, so a per-profile read cannot take the launch
+    profile's value (the same leak #84079 closes for scopes).
     """
     try:
         from agent.secret_scope import current_secret_scope, get_secret as _get_secret
     except Exception:
-        return os.environ.get(name)
-    if current_secret_scope() is None:
-        return os.environ.get(name)
-    return _get_secret(name)
+        _get_secret = None
+        scope = None
+    else:
+        scope = current_secret_scope()
+    if scope is not None and _get_secret is not None:
+        return _get_secret(name)  # a bound scope is authoritative, fail-closed (#84079)
+    read_home = _CONFIG_READ_HOME.get()
+    if _read_home_is_foreign(read_home):
+        val = _home_dotenv_values(read_home).get(name)
+        if val is not None:
+            return val
+    val = os.environ.get(name)
+    if val is not None:
+        return val
+    if read_home is not None:
+        return _home_dotenv_values(read_home).get(name)
+    return None
 
 
 def _env_expand_match(m: re.Match) -> str:
@@ -1445,10 +1552,36 @@ def _env_expand_match(m: re.Match) -> str:
     if val is not None:
         return val
     if inner.startswith("env:"):
-        logger.warning(
-            "Config ref %r: %s is not set (check ~/.hermes/.env); "
-            "keeping the literal placeholder", raw, name)
+        _warn_missing_env_ref(raw, name)
     return raw
+
+
+def _env_ref_source_hint() -> str:
+    """The ``.env`` the loader consults for the config being read: the read home's file when there is
+    one, else this platform's ``HERMES_HOME`` — never a hardcoded ``~/.hermes/.env``, which on a
+    desktop install (``%LOCALAPPDATA%\\hermes``) names a file nothing reads."""
+    read_home = _CONFIG_READ_HOME.get()
+    if read_home is not None:
+        return str(Path(read_home) / ".env")
+    try:
+        return str(get_env_path())
+    except Exception:  # health: allow BLE001 -- a hint must never break expansion
+        return "the Hermes .env"
+
+
+def _warn_missing_env_ref(raw: str, name: str) -> None:
+    """Warn ONCE per key per process, naming the file the value was looked for in.
+
+    The read site repeats: every gateway turn, every 30 s reconcile tick, and once per served profile
+    on a multiplexed host. Warning per read turned one operator mistake into ~11k lines/day/profile,
+    which is what hid a nine-hour loop from the log-flood detector (t_4023fd82).
+    """
+    if name in _WARNED_MISSING_ENV_REFS:
+        return
+    _WARNED_MISSING_ENV_REFS.add(name)
+    logger.warning(
+        "Config ref %r: %s is not set in %s (or the environment this process was started with); "
+        "keeping the literal placeholder", raw, name, _env_ref_source_hint())
 
 
 def _is_non_env_secret_ref(ref: str) -> bool:
@@ -1466,8 +1599,19 @@ def _env_ref_var_name(ref: str) -> Optional[str]:
     return ref
 
 
-def _expand_env_vars(obj):
-    """Recursively expand ``${VAR}`` / ``${env:VAR}`` in string values (keys/non-strings untouched)."""
+def _expand_env_vars(obj, *, use_home_dotenv: bool = True):
+    """Recursively expand ``${VAR}`` / ``${env:VAR}`` in string values (keys/non-strings untouched).
+
+    *use_home_dotenv=False* keeps the read home's dotenv layer out of the expansion: the managed
+    overlay must resolve against the process environment only, so a user cannot shadow a managed
+    literal through a ref they control (docs/design/managed-scope.md §4.1).
+    """
+    if not use_home_dotenv and _CONFIG_READ_HOME.get() is not None:
+        token = _CONFIG_READ_HOME.set(None)
+        try:
+            return _expand_env_vars(obj)
+        finally:
+            _CONFIG_READ_HOME.reset(token)
     if isinstance(obj, str):
         return _ENV_REF_RE.sub(_env_expand_match, obj)
     if isinstance(obj, dict):
@@ -2182,7 +2326,7 @@ def _merge_managed_overlay(expanded: dict[str, Any]) -> tuple[dict[str, Any], An
     if isinstance(managed_normalized.get("model"), str):
         managed_normalized = dict(managed_normalized)
         managed_normalized["model"] = {"default": managed_normalized["model"]}
-    return _deep_merge(expanded, _expand_env_vars(managed_normalized)), managed_config
+    return _deep_merge(expanded, _expand_env_vars(managed_normalized, use_home_dotenv=False)), managed_config
 
 
 def _load_config_cache_hit(path_key: str, cache_sig: Any) -> Optional[dict[str, Any]]:
@@ -2213,6 +2357,17 @@ def _load_config_cache_hit(path_key: str, cache_sig: Any) -> Optional[dict[str, 
 
 
 def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
+    """``load_config()`` with the ``${env:VAR}`` refs of the file it reads resolved against that
+    file's own home (``_config_read_home``) — the ``.env`` the loader consults for it."""
+    try:
+        read_home: Optional[Path] = get_config_path().parent
+    except Exception:  # health: allow BLE001 -- home resolution must not break a config load
+        read_home = None
+    with _config_read_home(read_home):
+        return _load_config_impl_scoped(want_deepcopy=want_deepcopy)
+
+
+def _load_config_impl_scoped(*, want_deepcopy: bool) -> dict[str, Any]:
     snapshot = _worker_config_snapshot()
     if snapshot is not None:
         return _deep_merge(copy.deepcopy(DEFAULT_CONFIG), snapshot)

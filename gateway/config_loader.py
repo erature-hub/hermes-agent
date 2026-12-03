@@ -500,13 +500,15 @@ def read_yaml_layers(home: Path) -> dict:
     if config_exists(config_path):
         yaml_cfg = read_config_doc(config_path) or {}
 
-    from hermes_cli.config import _expand_env_vars
+    from hermes_cli.config import _config_read_home, _expand_env_vars
 
     # ${VAR} / ${env:VAR} expansion — the same primitive the CLI loader applies, so platform
     # adapter settings (webhook secret, api_server key, teams credentials) arrive resolved
     # instead of as literal refs. User layer first: the managed overlay is expanded by
     # apply_managed_overlay itself and must not be re-resolved (config_effective._effective order).
-    yaml_cfg = _expand_env_vars(yaml_cfg)
+    # Resolved against *home*, whose config.yaml this is: this loader reads other profiles' files.
+    with _config_read_home(home):
+        yaml_cfg = _expand_env_vars(yaml_cfg)
 
     # Managed scope: overlay administrator-pinned values (this loader bypasses
     # hermes_cli.config.load_config, so managed quick_commands / stt would otherwise be ignored).
