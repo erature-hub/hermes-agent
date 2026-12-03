@@ -421,8 +421,12 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Defaults to HERMES_TENANT env if set."
         )),
         "priority": _prop("integer", (
-                "Dispatcher tiebreaker. Higher = picked sooner "
-                "when multiple ready tasks share an assignee."
+                "Dispatcher tiebreaker, 0..=10 ONLY: 0-2 low, 3-6 standard, "
+                "7-9 medium, 10 high. Higher = picked sooner when multiple "
+                "ready tasks share an assignee. This is not an importance or "
+                "severity score (Anvil derives those from evidence). Values "
+                "outside 0..=10 are clamped into the band and the requested "
+                "value is recorded on the task's event stream."
         )),
         "workspace_kind": {
             "type": "string",

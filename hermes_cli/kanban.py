@@ -383,6 +383,11 @@ def _cmd_create(args: argparse.Namespace) -> int:
         _print_json(_task_to_dict(task))
     else:
         print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'})")
+        requested_priority = getattr(args, "priority", None)
+        if requested_priority is not None and requested_priority != task.priority:
+            print(f"⚠  --priority {requested_priority} is outside the documented band "
+                  f"0..=10; applied {task.priority} (the request is on the card's "
+                  f"priority_normalized event).", file=sys.stderr)
         # Warn only for ready+assigned tasks that would sit without a dispatcher (triage/todo idle
         # by design, unassigned can't dispatch); skipped under --json so stdout stays parseable.
         if task.status == "ready" and task.assignee:
@@ -958,16 +963,24 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     metadata, rc = _parse_metadata_flag(raw_metadata)
     if rc:
         return rc
+    applied_priority = priority
+    if priority is not None:
+        applied_priority, _ = kb.clamp_priority(priority, where="kanban edit --priority")
     with kbc.connect_closing() as conn:
         ok = kb.edit_task(
             conn, args.task_id, title=title, body=body, priority=priority,
             result=result, summary=summary, metadata=metadata,
         )
-    return _ok_or_err(
+    rc = _ok_or_err(
         ok,
         f"cannot edit {args.task_id} (unknown id, or --result used on a task that is not done)",
         f"Edited {args.task_id}",
     )
+    if rc == 0 and priority is not None and applied_priority != priority:
+        print(f"⚠  --priority {priority} is outside the documented band 0..=10; "
+              f"applied {applied_priority} (the request is on the card's "
+              f"reprioritized event).", file=sys.stderr)
+    return rc
 
 
 def _commented(conn, reason: Optional[str], author, prefix: str, op):
