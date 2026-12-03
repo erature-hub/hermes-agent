@@ -608,18 +608,64 @@ def _prepend_missing_path_entries(existing_path: str, dirs: list[str]) -> str:
     return os.pathsep.join([*missing, *entries]) if missing else existing_path
 
 
+def _app_package_dir(directory: str) -> bool:
+    """True when *directory* sits inside an MSIX package (``…\\WindowsApps\\…``)."""
+    return any(part.lower() == "windowsapps" for part in directory.replace("\\", "/").split("/"))
+
+
+def _ships_git_exe(directory: str) -> bool:
+    """True when *directory* holds the ``git.exe`` a PATH lookup would find."""
+    if not directory:
+        return False
+    try:
+        return os.path.isfile(os.path.join(directory, "git.exe"))
+    except OSError:  # a path we cannot even spell is not a git dir
+        return False
+
+
+def _packaged_git_dir(directory: str) -> bool:
+    """True for a dir whose ``git.exe`` only the package itself can start (the MSIX hazard)."""
+    return _app_package_dir(directory) and _ships_git_exe(directory)
+
+
+def _user_git_first(path: str) -> str:
+    """*path* with the user's own ``git.exe`` ahead of a packaged one, else unchanged.
+
+    A sealed Windows payload's Git lives under ``WindowsApps``, and a process whose own
+    executable is outside the package cannot start anything inside it: a non-packaged
+    ``gh``/``npm`` that resolves ``git`` to ``…\\ucrt64\\bin\\git.exe`` dies with "Access is
+    denied" (see ``pm.user_facing``). Windows resolves ``git`` for a spawned tool through
+    PATH, so a packaged dir that precedes the user's git breaks every ``gh`` call that
+    infers a remote. The user's git dir moves just far enough to lead it and nothing else
+    changes order, so Git Bash's coreutils stay ahead of System32. With no packaged git,
+    or no user git to promote, *path* comes back untouched.
+    """
+    entries = path.split(os.pathsep)
+    packaged = next((i for i, entry in enumerate(entries) if _packaged_git_dir(entry)), None)
+    if packaged is None:
+        return path
+    owner = next((i for i, entry in enumerate(entries)
+                  if not _app_package_dir(entry) and _ships_git_exe(entry)), None)
+    if owner is None or owner < packaged:
+        return path
+    moved = list(entries)
+    moved.insert(packaged, moved.pop(owner))
+    return os.pathsep.join(moved)
+
+
 def _user_tools_first(existing_path: str) -> str:
     """*existing_path* with the user's tools before Hermes's (``pm.user_facing``) and, on
     Windows, Git Bash's dirs first. They go first even when already listed: they are store
     dirs that now sit behind the user's entries, and a non-login ``bash -c`` needs its
-    coreutils ahead of System32's lookalikes."""
+    coreutils ahead of System32's lookalikes. A packaged ``git.exe`` still yields to the
+    user's (``_user_git_first``): nothing outside the MSIX package can start one."""
     from pm.user_facing import user_facing_path
 
     path = user_facing_path(existing_path)
     bash_dirs = _git_bash_bin_dirs()
     keys = {os.path.normcase(d) for d in bash_dirs}
     rest = [p for p in path.split(os.pathsep) if p and os.path.normcase(p) not in keys]
-    return os.pathsep.join([*bash_dirs, *rest]) if bash_dirs else path
+    return _user_git_first(os.pathsep.join([*bash_dirs, *rest]) if bash_dirs else path)
 
 
 # POSIX-sh-family shells that understand spawn_local's ``[shell, "-lic", "set +m; …"]``

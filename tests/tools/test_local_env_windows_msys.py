@@ -343,3 +343,101 @@ def test_git_bash_dirs_stay_first_when_hermes_tools_move_behind_the_users(monkey
     monkeypatch.setattr(local_mod, "_git_bash_bin_dirs", lambda: [bash_dir])
     path = os.pathsep.join([bash_dir, node_dir, system32])
     assert local_mod._user_tools_first(path).split(os.pathsep) == [bash_dir, system32, node_dir]
+
+
+# ---------------------------------------------------------------------------
+# A packaged (MSIX) git.exe must not shadow the user's
+#
+# A sealed payload's Git lives under ``WindowsApps`` and a program whose own
+# executable is outside the package cannot start one inside it: a non-packaged
+# ``gh`` that resolves ``git`` from ``…\ucrt64\bin`` dies with "Access is denied"
+# on every ``gh pr …`` that infers a remote. ``gh`` finds git through the PATH
+# Hermes builds, so the user's git has to lead the packaged one.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def packaged_git(tmp_path):
+    """A Git-for-Windows 2.56 payload inside a fake MSIX package, plus a host Git.
+
+    Real layout on this host: ``ucrt64/bin`` and the root ``bin`` ship ``git.exe``,
+    ``usr/bin`` ships only coreutils. Files are empty — the PATH code only needs to
+    know a ``git.exe`` is there.
+    """
+    git = (tmp_path / "Program Files" / "WindowsApps" / "NousResearchInc.HermesAgent_1.0_x64__hash"
+           / "app" / "resources" / "agent-payload" / "tools" / "git-2.56.1+1-win32-x64")
+    for sub in ("ucrt64/bin", "usr/bin", "bin"):
+        (git / sub).mkdir(parents=True)
+    (git / "ucrt64" / "bin" / "git.exe").write_bytes(b"")
+    (git / "bin" / "git.exe").write_bytes(b"")
+    host = tmp_path / "Program Files" / "Git" / "cmd"
+    host.mkdir(parents=True)
+    (host / "git.exe").write_bytes(b"")
+    bash_dirs = [str(git / "ucrt64" / "bin"), str(git / "usr" / "bin"), str(git / "bin")]
+    return bash_dirs, str(host), str(tmp_path / "Windows" / "System32")
+
+
+def _path_with_the_packaged_bash_first(monkeypatch, packaged_git, path):
+    import pm.install
+    from tools.environments import local as local_mod
+
+    bash_dirs, _host_git, _system32 = packaged_git
+    monkeypatch.setattr(pm.install, "_store_path_dirs", list)
+    monkeypatch.setattr(local_mod, "_git_bash_bin_dirs", lambda: bash_dirs)
+    return local_mod._user_tools_first(path).split(os.pathsep)
+
+
+def test_the_users_git_leads_a_packaged_one(monkeypatch, packaged_git):
+    """Host ``C:\\Program Files\\Git\\cmd`` precedes ``WindowsApps\\…\\ucrt64\\bin``."""
+    bash_dirs, host_git, system32 = packaged_git
+    path = os.pathsep.join([host_git, system32])
+
+    entries = _path_with_the_packaged_bash_first(monkeypatch, packaged_git, path)
+
+    assert entries.index(host_git) < entries.index(bash_dirs[0]), entries
+
+
+def test_packaged_coreutils_still_lead_system32(monkeypatch, packaged_git):
+    """The reason the dirs are prepended survives: ``usr/bin`` and ``bin`` beat System32."""
+    bash_dirs, host_git, system32 = packaged_git
+    path = os.pathsep.join([host_git, system32])
+
+    entries = _path_with_the_packaged_bash_first(monkeypatch, packaged_git, path)
+
+    assert entries.index(bash_dirs[1]) < entries.index(system32), entries  # usr/bin
+    assert entries.index(bash_dirs[2]) < entries.index(system32), entries  # bin
+
+
+def test_a_packaged_git_is_never_promoted_over_an_existing_git(monkeypatch, packaged_git):
+    """Idempotent: a PATH the fix already ordered keeps the user's git first."""
+    bash_dirs, host_git, system32 = packaged_git
+    once = os.pathsep.join(_path_with_the_packaged_bash_first(
+        monkeypatch, packaged_git, os.pathsep.join([host_git, *bash_dirs, system32])))
+
+    twice = _path_with_the_packaged_bash_first(monkeypatch, packaged_git, once)
+
+    assert twice[0] == host_git, twice
+    assert twice == once.split(os.pathsep)
+
+
+def test_no_user_git_leaves_the_packaged_dirs_alone(monkeypatch, packaged_git):
+    """Nothing to promote: the packaged git is the only git, so PATH keeps its order."""
+    bash_dirs, _host_git, system32 = packaged_git
+
+    entries = _path_with_the_packaged_bash_first(monkeypatch, packaged_git, system32)
+
+    assert entries == [*bash_dirs, system32]
+
+
+def test_path_without_a_packaged_git_is_returned_unchanged(monkeypatch, packaged_git):
+    """No MSIX git on PATH on POSIX (or a host-only Git): not one byte of the PATH moves."""
+    import pm.install
+    from tools.environments import local as local_mod
+
+    _bash_dirs, host_git, system32 = packaged_git
+    monkeypatch.setattr(pm.install, "_store_path_dirs", list)
+    monkeypatch.setattr(local_mod, "_git_bash_bin_dirs", list)
+    path = os.pathsep.join([system32, host_git])
+
+    assert local_mod._user_tools_first(path) == path
+
