@@ -18,7 +18,8 @@ needs a token and lives in the workflow, not here.
 
 Usage:
     scan_plugin_payloads.py <plugin-dir>
-Exit 0 = clean, 1 = a payload was found (lines on stdout), 2 = bad usage.
+Exit 0 = clean, 1 = a payload was found (lines on stdout), 2 = bad usage or the
+tracked file set could not be read (fail closed — never a clean verdict).
 """
 from __future__ import annotations
 
@@ -32,6 +33,21 @@ import sys
 import tarfile
 import zipfile
 from pathlib import Path
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
+
+class ScanUnavailable(RuntimeError):
+    """The shipped file set could not be established, so no verdict is possible.
+
+    A scan of the WRONG population is worse than no scan: it reports "clean"
+    for a tree nobody actually measured. So a git that never ran raises here
+    instead of falling through to a wider or empty population.
+    """
+
 
 # Source extensions whose archives stay reviewable. Anything else inside an
 # archive (a nested archive, a binary, an unknown blob) fails the whole archive.
@@ -175,18 +191,31 @@ def _file_problem(path: Path, rel: str) -> str | None:
 def _shipped_files(plugin_dir: Path) -> list[Path]:
     """Files the pinned commit ships. In a git checkout that is the tracked set: the
     catalog gate runs `hermes plugins validate` (which imports the plugin) before this
-    scan, so untracked `__pycache__/*.pyc` it wrote must not read as committed bytecode."""
+    scan, so untracked `__pycache__/*.pyc` it wrote must not read as committed bytecode.
+
+    "git ran and said this is not a checkout" keeps the documented fallback to every
+    file on disk (the conservative superset for an untracked directory). "git never
+    ran" is NOT that fact: it raises ``ScanUnavailable``, because the fallback would
+    silently swap the population the verdict was computed from.
+    """
     try:
-        out = subprocess.run(["git", "-C", str(plugin_dir), "ls-files", "-z"],
-                             capture_output=True, check=True, timeout=120).stdout
-    except (OSError, subprocess.SubprocessError):
-        out = b""
+        proc = _host_git.run_git(["ls-files", "-z"], cwd=plugin_dir, timeout=120, check=False)
+    except _host_git.GitUnavailable as exc:
+        raise ScanUnavailable(
+            f"cannot list the tracked files of {plugin_dir}: {exc}") from exc
+    out = proc.stdout if proc.returncode == 0 else b""
     tracked = [plugin_dir / os.fsdecode(p) for p in out.split(b"\0") if p]
     # Not a checkout, or a tree nothing tracks (an untracked dir inside some other repo).
     return sorted(tracked) if tracked else sorted(plugin_dir.rglob("*"))
 
 
 def scan(plugin_dir: Path) -> list[str]:
+    """Rule-17 findings for the files the pinned commit ships.
+
+    Raises ``ScanUnavailable`` when the shipped set cannot be established; an
+    empty list therefore always means "the right population was scanned and was
+    clean", never "the scan did not happen".
+    """
     findings: list[str] = []
     for path in _shipped_files(plugin_dir):
         if path.is_symlink() or not path.is_file():
@@ -207,7 +236,12 @@ def main(argv: list[str]) -> int:
     if not root.is_dir():
         print(f"not a directory: {root}", file=sys.stderr)
         return 2
-    findings = scan(root)
+    try:
+        findings = scan(root)
+    except ScanUnavailable as exc:
+        # Fail closed: exit 2 is "no verdict", which every caller already refuses.
+        print(f"scan_plugin_payloads: {exc}", file=sys.stderr)
+        return 2
     for f in findings:
         print(f)
     return 1 if findings else 0
