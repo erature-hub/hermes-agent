@@ -278,6 +278,7 @@ class GatewayKanbanWatchersMixin:
         # broken PATH, missing venv, or credential loss.
         bad_ticks = 0
         last_warn_at = 0
+        last_dead_letter_at = 0
         results: Optional[list] = None
         dispatcher = _KanbanDispatcher(_kb, settings)
 
@@ -320,6 +321,15 @@ class GatewayKanbanWatchersMixin:
                         bad_ticks, f" Last tick held back: {held}." if held else "",
                     )
                     last_warn_at = now
+                # A card assigned to a profile that exists nowhere is invisible to
+                # the zero-spawn counter above: it stays silent while the rest of
+                # the fleet is busy, and one board event per card is not a signal
+                # anyone reads. Alarm it on its own clock, the same 5-minute
+                # cadence as the stuck line.
+                dead = _kbd.describe_dead_letters(res for _slug, res in (results or []))
+                if dead and now - last_dead_letter_at >= 300:
+                    logger.warning("%s", dead)
+                    last_dead_letter_at = now
             except asyncio.CancelledError:
                 logger.debug("kanban dispatcher: cancelled")
                 self._release_kanban_dispatcher_lock()
