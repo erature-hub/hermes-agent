@@ -31,6 +31,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Shared host-git resolution: bare `"git"` can resolve to the MSIX git.exe
+# under %ProgramFiles%\WindowsApps, which a non-packaged interpreter cannot
+# execute (WinError 5). See `_host_git`.
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import _host_git
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 SKIP_SUBSTRINGS = (
@@ -56,9 +65,35 @@ def run(*args: str, check: bool = True) -> str:
     return result.stdout.strip()
 
 
-def new_emails() -> list[str]:
-    base = run("git", "merge-base", "origin/main", "HEAD")
-    log = run("git", "log", f"{base}..HEAD", "--format=%ae", "--no-merges", check=False)
+def run_git(*args: str, check: bool = True) -> str:
+    """Run `git` through the shared resolver, not through PATH.
+
+    A bare ``"git"`` can land on the MSIX git.exe under ``%ProgramFiles%\\
+    WindowsApps``, which this interpreter cannot execute. Raises
+    ``_host_git.GitUnavailable`` (a ``RuntimeError``) when git cannot be
+    started at all — callers must treat that as "not checked", never as clean.
+    """
+    result = _host_git.run_git(
+        list(args), cwd=str(REPO_ROOT), text=True, encoding="utf-8", errors="replace",
+    )
+    if check and result.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def new_emails() -> list[str] | None:
+    """Emails introduced on this branch, or None when git is unusable.
+
+    None is the fail-CLOSED value, and it is not the same fact as ``[]``: an
+    empty list means "read the history, nothing new", which makes ``main``
+    print "all contributor emails are mapped" for a branch nobody inspected.
+    """
+    try:
+        base = run_git("merge-base", "origin/main", "HEAD")
+    except _host_git.GitUnavailable as exc:
+        print(f"ERROR: cannot run git, so attribution was NOT checked: {exc}", file=sys.stderr)
+        return None
+    log = run_git("log", f"{base}..HEAD", "--format=%ae", "--no-merges", check=False)
     return sorted({e for e in log.splitlines() if e.strip()})
 
 
@@ -106,14 +141,25 @@ def main() -> int:
                         help="auto-create contributors/emails/ mapping files")
     args = parser.parse_args()
 
-    unmapped = [e for e in new_emails() if not is_mapped(e)]
+    emails = new_emails()
+    if emails is None:
+        # Fail CLOSED with a distinct exit code: an unreadable history must not
+        # masquerade as "nothing to check" (exit 0) or "unmapped emails" (exit 1).
+        print("Attribution audit SKIPPED: git is unavailable (see the error above).")
+        return 2
+
+    unmapped = [e for e in emails if not is_mapped(e)]
     if not unmapped:
         print("✅ All contributor emails on this branch are mapped.")
         return 0
 
     failed = []
     for email in unmapped:
-        author = run("git", "log", f"--author={email}", "--format=%an", "-1", check=False)
+        try:
+            author = run_git("log", f"--author={email}", "--format=%an", "-1", check=False)
+        except _host_git.GitUnavailable:
+            # Cosmetic only: the mapping decision above already succeeded.
+            author = "unknown"
         if not args.fix:
             print(f"⚠️  unmapped: {email} ({author})")
             continue

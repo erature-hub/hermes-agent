@@ -38,6 +38,13 @@ from pathlib import Path
 # from hermes_cli.update_channel — the single authority — instead of a
 # re-typed regex (hermes_cli/__init__.py is import-light).
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# The shared host-git resolver lives next to this script (see `_host_git`):
+# bare `"git"` can resolve to the MSIX git.exe under %ProgramFiles%\WindowsApps,
+# which a non-packaged Python may not execute (PermissionError [WinError 5]).
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _host_git
 
 from hermes_cli import update_channel
 from hermes_cli.steward import UPDATE_MECHANISMS
@@ -64,12 +71,20 @@ FALLBACK_COMMIT = "0" * 40
 
 
 def _run_git(*args: str, cwd: str | Path = _REPO_ROOT) -> str | None:
+    """Provenance read, or None when it cannot be read.
+
+    None is the documented "no provenance" value: the caller falls back to
+    FALLBACK_COMMIT/BASE "unknown" rather than inventing a sha. A git that could
+    not be SPAWNED (WinError 5 on the MSIX PATH) is warned about once and lands
+    here too — never as an empty string that reads like a real (empty) answer.
+    """
     try:
-        result = subprocess.run(
-            ["git", *args], capture_output=True, text=True, timeout=5, cwd=str(cwd),
-            check=False,
+        result = _host_git.run_git(
+            list(args), text=True, timeout=5, cwd=str(cwd)
         )
-    except (OSError, subprocess.SubprocessError):
+    except _host_git.GitUnavailable:
+        # `run_git` warned once per process; None is the documented "no
+        # provenance" value the caller turns into "unknown".
         return None
     value = (result.stdout or "").strip()
     return value if result.returncode == 0 and value else None

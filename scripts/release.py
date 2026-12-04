@@ -21,6 +21,11 @@ from pathlib import Path
 # canary-tag authority from hermes_cli.update_channel (hermes_cli/__init__.py
 # is import-light: only os/sys + version constants).
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# The shared host-git resolver lives in scripts/ (see `_host_git`): a bare `"git"`
+# can resolve to the MSIX git.exe under %ProgramFiles%\WindowsApps, which a
+# non-packaged Python may not execute (PermissionError [WinError 5]).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _host_git
 
 from hermes_cli.update_channel import (
     _CANARY_TAG_RE, STABLE_TAG_RE, canary_tag_for_date, canary_timestamp,
@@ -32,13 +37,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def git(*args, cwd=None):
-    """Run a git command and return stdout."""
-    result = subprocess.run(
-        ["git"] + list(args),
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        cwd=cwd or str(REPO_ROOT),
-        check=False,
-    )
+    """Run a git command and return stdout.
+
+    Aborts with exit 2 when git could not be SPAWNED: the release tool must not
+    interpret "no spawnable git" as "no remotes"/"no commits" and keep going.
+    """
+    result = _git_run(args, cwd=cwd)
     if result.returncode != 0:
         print(f"git {' '.join(args)} failed: {result.stderr}", file=sys.stderr)
         return ""
@@ -47,13 +51,20 @@ def git(*args, cwd=None):
 
 def git_result(*args, cwd=None):
     """Run a git command and return the full CompletedProcess."""
-    return subprocess.run(
-        ["git"] + list(args),
-        capture_output=True,
-        text=True, encoding="utf-8", errors="replace",
-        cwd=cwd or str(REPO_ROOT),
-        check=False,
-    )
+    return _git_run(args, cwd=cwd)
+
+
+def _git_run(args, cwd=None):
+    try:
+        return _host_git.run_git(
+            list(args),
+            text=True, encoding="utf-8", errors="replace",
+            cwd=cwd or str(REPO_ROOT),
+        )
+    except _host_git.GitUnavailable as exc:
+        print(f"ERROR: git could not be spawned ({exc}); the release tool cannot continue.",
+              file=sys.stderr)
+        raise SystemExit(2)
 
 
 def list_remotes() -> list[str]:

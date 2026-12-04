@@ -98,6 +98,15 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 
+# Shared host-git resolution: bare `"git"` can resolve to the MSIX git.exe under
+# %ProgramFiles%\WindowsApps, which a non-packaged interpreter cannot execute
+# (WinError 5). See `_host_git`.
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import _host_git
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Known entrypoint seeds, not a history path filter. Discovery also scans
@@ -726,12 +735,18 @@ def analyse(
 
 def _git(*args: str, input: bytes | None = None) -> bytes:
     try:
-        return subprocess.run(
-            ["git", "--no-replace-objects", *args], cwd=REPO_ROOT,
-            input=input, capture_output=True, check=True,
+        return _host_git.run_git(
+            ["--no-replace-objects", *args], cwd=REPO_ROOT,
+            input=input, text=False, check=True,
         ).stdout
     except subprocess.CalledProcessError as exc:
         raise AuditError(exc.stderr.decode("utf-8", "replace").strip()) from exc
+    except _host_git.GitUnavailable as exc:
+        # Fail CLOSED. No history read means no verdict: an incomplete audit
+        # must never be mistaken for a smaller contract, so this surfaces as an
+        # AuditError (clean non-zero exit) rather than a PermissionError
+        # traceback — or worse, an empty commit list.
+        raise AuditError(str(exc)) from exc
 
 
 def _full_history_ref(ref: str = "origin/main") -> str:

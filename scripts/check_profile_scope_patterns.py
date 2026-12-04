@@ -21,11 +21,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+# Shared host-git resolution (see `_host_git`): a bare `"git"` can resolve to the
+# MSIX git.exe under %ProgramFiles%\WindowsApps, which a non-packaged Python may
+# not execute (PermissionError [WinError 5]).
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import _host_git
 
 ROOT = Path(__file__).resolve().parent.parent
 PATTERNS = ROOT / "scripts" / "ci" / "profile_scope_patterns.json"
@@ -78,7 +88,9 @@ def scan_text(rel: str, text: str, patterns: list[dict], lines: set[int] | None 
 
 
 def _git(*args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    """Run the host git. An empty diff must mean "no changes", never "no git"."""
+    proc = _host_git.run_git([*args], cwd=ROOT, text=True, encoding="utf-8",
+                             errors="replace")
     return proc.stdout
 
 
@@ -107,8 +119,8 @@ def added_lines_vs_base(base: str, head: str | None) -> dict[str, set[int]]:
 
 def _read(rel: str, head: str | None) -> str | None:
     if head:
-        cmd = ["git", "show", f"{head}:{rel}"]
-        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        r = _host_git.run_git(["show", f"{head}:{rel}"], cwd=ROOT, text=True,
+                              encoding="utf-8", errors="replace")
         return r.stdout if r.returncode == 0 else None
     path = ROOT / rel
     return path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else None
@@ -142,7 +154,12 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     patterns = load_patterns()
-    findings = run(args.base, args.head, args.files, patterns)
+    try:
+        findings = run(args.base, args.head, args.files, patterns)
+    except _host_git.GitUnavailable as exc:
+        # Advisory is not licence to report a clean result it never computed.
+        print(f"profile-scope patterns: COULD NOT RUN — git could not be spawned ({exc})")
+        return 2
     if args.json:
         Path(args.json).write_text(json.dumps([asdict(f) for f in findings], indent=2) + "\n", encoding="utf-8")
     if not findings:

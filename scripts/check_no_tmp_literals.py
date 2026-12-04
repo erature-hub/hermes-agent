@@ -52,6 +52,15 @@ import sys
 import warnings
 from pathlib import Path
 
+# Shared host-git resolution (see `_host_git`): a bare `"git"` can resolve to the
+# MSIX git.exe under %ProgramFiles%\WindowsApps, which a non-packaged Python may
+# not execute (PermissionError [WinError 5]).
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import _host_git
+
 ROOT = Path(__file__).resolve().parent.parent
 SELF = Path(__file__).resolve()
 
@@ -167,13 +176,22 @@ def _skip_file(path: Path) -> bool:
 def _git_ignored(root: Path) -> set[Path]:
     """Ignored/untracked-by-.gitignore paths (runner artifacts such as ``test_durations.json``)
     are build products, not sources; a scan that reads them fails on whatever the last test
-    run wrote. Empty when *root* is not a git checkout."""
+    run wrote. Empty when *root* is not a git checkout.
+
+    Fail-CLOSED, not fail-quiet: an unspawnable git yields an EMPTY exclusion set,
+    so every file is scanned and the check errs toward reporting. It can never
+    shrink the scan to nothing.
+    """
     try:
-        out = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
-            capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL,
+        out = _host_git.run_git(
+            ["-C", str(root), "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+            text=True, check=True, stdin=subprocess.DEVNULL,
         ).stdout
-    except (OSError, subprocess.CalledProcessError):
+    except subprocess.CalledProcessError:
+        return set()  # git ran and said "not a repository": nothing is ignored
+    except _host_git.GitUnavailable:
+        # `run_git` already warned once per process; nothing is excluded, so the
+        # scan gets STRICTER (it reports more), never quieter.
         return set()
     return {root / rel for rel in out.split("\0") if rel}
 

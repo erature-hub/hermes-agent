@@ -44,6 +44,12 @@ from typing import Any, Callable, Iterable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+# Shared host-git resolution (see `_host_git`): bare `"git"` can resolve to the
+# MSIX git.exe under %ProgramFiles%\WindowsApps, which a non-packaged Python may
+# not execute (PermissionError [WinError 5]).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _host_git
+
 SUPPRESS_MARKER = re.compile(r"#\s*windows-footgun\s*:\s*ok\b", re.IGNORECASE)
 
 # Line-level guard hints. If a line contains any of these tokens, we assume
@@ -824,30 +830,36 @@ def scan_file(path: Path, footguns: list[Footgun]) -> list[tuple[int, str, Footg
     return matches
 
 
-def get_staged_files() -> list[Path]:
-    """Return paths staged in the current git index. Empty on non-git trees."""
+def get_staged_files() -> list[Path] | None:
+    """Return paths staged in the current git index.
+
+    ``None`` means "git could not be read" — distinct from ``[]``, which means
+    "git ran and nothing is staged". Only the second is a clean verdict.
+    """
     try:
-        out = subprocess.check_output(
-            ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+        out = _host_git.run_git(
+            ["diff", "--cached", "--name-only", "--diff-filter=ACMR"],
             cwd=REPO_ROOT,
-            stderr=subprocess.DEVNULL,
             text=True, encoding='utf-8', errors='replace',
-        )
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return []
+        ).stdout
+    except _host_git.GitUnavailable:
+        return None
+    except subprocess.CalledProcessError:
+        return []  # git ran and said "not a repository": nothing is staged
     return [REPO_ROOT / f for f in out.splitlines() if f.strip()]
 
 
-def get_diff_files(ref: str) -> list[Path]:
-    """Return paths modified vs. the given git ref."""
+def get_diff_files(ref: str) -> list[Path] | None:
+    """Return paths modified vs. the given git ref (``None`` = git unreadable)."""
     try:
-        out = subprocess.check_output(
-            ["git", "diff", f"{ref}...HEAD", "--name-only", "--diff-filter=ACMR"],
+        out = _host_git.run_git(
+            ["diff", f"{ref}...HEAD", "--name-only", "--diff-filter=ACMR"],
             cwd=REPO_ROOT,
-            stderr=subprocess.DEVNULL,
             text=True, encoding='utf-8', errors='replace',
-        )
-    except (subprocess.CalledProcessError, FileNotFoundError):
+        ).stdout
+    except _host_git.GitUnavailable:
+        return None
+    except subprocess.CalledProcessError:
         return []
     return [REPO_ROOT / f for f in out.splitlines() if f.strip()]
 
@@ -919,11 +931,25 @@ def main(argv: list[str]) -> int:
         roots = [r for r in roots if r.exists()]
     elif args.diff:
         roots = get_diff_files(args.diff)
+        if roots is None:
+            print(
+                f"::error::git could not be spawned, so `git diff {args.diff}...HEAD` "
+                "is UNKNOWN — nothing was scanned.",
+                file=sys.stderr,
+            )
+            return 2
     elif args.paths:
         roots = [p.resolve() for p in args.paths]
     else:
         # Default: staged changes
         roots = get_staged_files()
+        if roots is None:
+            print(
+                "::error::git could not be spawned, so the staged set is UNKNOWN — "
+                "nothing was scanned. Pass --all or explicit paths, or fix git on PATH.",
+                file=sys.stderr,
+            )
+            return 2
         if not roots:
             print(
                 "No staged files to scan. Pass --all for a full-repo scan, "

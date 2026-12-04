@@ -43,6 +43,11 @@ from typing import Any, Callable, Dict, List
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
+# Shared host-git resolution (see `_host_git`): bare `"git"` can resolve to the
+# MSIX git.exe under %ProgramFiles%\WindowsApps, which a non-packaged Python may
+# not execute (PermissionError [WinError 5]).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _host_git
 
 GENERATOR_VERSION = 1
 
@@ -189,16 +194,25 @@ def _expect_for(platform: str, vector_id: str) -> tuple:
 
 
 def _oracle_commit() -> str:
+    """The commit the vectors were generated from, or "unknown" when unreadable.
+
+    "unknown" is an honest provenance value, not a claim: the generated vectors
+    say so instead of recording an empty sha. A git that cannot be SPAWNED is
+    handled explicitly (the historical `except Exception` hid it as well).
+    """
     try:
         return (
-            subprocess.run(
-                ["git", "rev-parse", "HEAD"],
+            _host_git.run_git(
+                ["rev-parse", "HEAD"],
                 cwd=REPO_ROOT,
-                capture_output=True,
                 text=True,
                 check=True,
             ).stdout.strip()
         )
+    except _host_git.GitUnavailable as exc:
+        print(f"WARNING: git could not be spawned ({exc}); vector provenance is unknown",
+              file=sys.stderr)
+        return "unknown"
     except Exception:
         return "unknown"
 
