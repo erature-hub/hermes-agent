@@ -47,6 +47,10 @@ _INPUT_FILES = (
     "apps/desktop/scripts/probe-prepared-native.mjs",
     # Shared Python modules preparation imports from outside the globbed packages below, mostly
     # inside functions. A new late import of such a module must be added here by hand.
+    # `scripts/_host_git.py` is imported at module level by scripts/bundles/native.py and
+    # desktop_prepare.py, and it sits outside `scripts/bundles/*.py`, so changing the guard
+    # must invalidate the preparation cache.
+    "scripts/_host_git.py",
     "scripts/releases/versioning.py", "scripts/releases/semver.py",
     "scripts/releases/bundle_env.py", "scripts/releases/commit_build.py", "scripts/termux/deb_version.py",
     "hermes_cli/__init__.py", "hermes_cli/release_channels.py", "hermes_cli/update_channel.py",

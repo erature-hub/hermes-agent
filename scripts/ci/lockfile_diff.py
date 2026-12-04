@@ -37,7 +37,6 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-import subprocess
 import sys
 
 # CI runs this file directly on the runner's Python, outside any package.
@@ -45,6 +44,14 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.ci.pnpm_lock import section, section_keys
+
+# The shared WinError-5 guard, resolved by path: this file is also loaded by
+# tests via ``spec_from_file_location`` and deployed flat into ~/.hermes/scripts,
+# so it cannot rely on either invocation's import root.
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
 
 
 def parse_lockfile(text: str) -> dict[str, str]:
@@ -280,10 +287,14 @@ def render_markdown(diffs: dict[str, dict[str, list]]) -> str:
 
 
 def _git_show(ref: str, path: str, repo_root: str) -> str | None:
-    """Contents of ``path`` at ``ref``, or None if it doesn't exist there."""
-    proc = subprocess.run(
-        ["git", "show", f"{ref}:{path}"],
-        capture_output=True,
+    """Contents of ``path`` at ``ref``, or None if it doesn't exist there.
+
+    "Doesn't exist at that ref" is a fact git reported; "git never ran" is not,
+    and it raises :class:`GitUnavailable` (a ``RuntimeError``) instead of the
+    ``None`` that would read as an absent lockfile.
+    """
+    proc = _host_git.run_git(
+        ("show", f"{ref}:{path}"),
         text=True, encoding="utf-8", errors="replace",
         cwd=repo_root,
         check=False,
@@ -292,9 +303,8 @@ def _git_show(ref: str, path: str, repo_root: str) -> str | None:
 
 
 def _tracked_lockfiles(ref: str, repo_root: str) -> set[str]:
-    proc = subprocess.run(
-        ["git", "ls-tree", "-r", "--name-only", ref],
-        capture_output=True,
+    proc = _host_git.run_git(
+        ("ls-tree", "-r", "--name-only", ref),
         text=True, encoding="utf-8", errors="replace",
         cwd=repo_root,
         check=True,
@@ -324,7 +334,13 @@ def main() -> int:
     ap.add_argument("--repo-root", default=".", help="repository root")
     args = ap.parse_args()
 
-    diffs = diff_refs(args.base, args.head, args.repo_root)
+    try:
+        diffs = diff_refs(args.base, args.head, args.repo_root)
+    except _host_git.GitUnavailable as exc:
+        # No report is written: an empty file means "no version changes" to the
+        # caller, and an unspawnable git is not that.
+        print(f"lockfile-diff: git could not be spawned ({exc}); no report written", file=sys.stderr)
+        return 2
     markdown = render_markdown(diffs)
     with open(args.output, "w", encoding="utf-8") as fh:
         fh.write(markdown)

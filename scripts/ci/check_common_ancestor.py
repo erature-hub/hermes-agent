@@ -8,7 +8,8 @@ parent-less root commit. ``git merge-base`` exits non-zero AND prints nothing wh
 commits share no ancestor; both are checked so the message is clear whichever signal fires.
 Writes the ``history-check`` review status (scripts/ci/review_status.py).
 
-Exit codes: 0 = common ancestor found, 1 = unrelated histories.
+Exit codes: 0 = common ancestor found, 1 = unrelated histories,
+2 = git could not be spawned (the ancestry is unknown, not absent).
 """
 
 from __future__ import annotations
@@ -19,6 +20,11 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
 
 from scripts.ci.review_status import action_required, publish
 
@@ -45,15 +51,31 @@ To fix, rebase your changes onto current main:
 """ + "\n".join(f"  {line}" for line in REBASE_STEPS.splitlines())
 
 
+class GitFailed(RuntimeError):
+    """git could not be spawned: the ancestry is unknown, not absent."""
+
+
 def merge_base() -> str:
-    """The merge base of origin/main and HEAD, or "" when there is none."""
-    result = subprocess.run(("git", "merge-base", "origin/main", "HEAD"), capture_output=True,
-                            text=True, stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT, check=False)
+    """The merge base of origin/main and HEAD, or "" when there is none.
+
+    "" means git answered "no common ancestor". A git that never ran raises
+    :class:`GitFailed` instead, so the caller reports "could not run" rather
+    than telling the contributor to rebase onto a main it never compared to.
+    """
+    try:
+        result = _host_git.run_git(("merge-base", "origin/main", "HEAD"), check=False,
+                                   text=True, stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT)
+    except _host_git.GitUnavailable as exc:
+        raise GitFailed(str(exc)) from exc
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
 def main() -> int:
-    base = merge_base()
+    try:
+        base = merge_base()
+    except GitFailed as exc:
+        print(f"::error::git could not be spawned ({exc}); the ancestry is unknown")
+        return 2
     if base:
         print(f"::notice::Common ancestor with main: {base}")
         publish([], ARTIFACT)

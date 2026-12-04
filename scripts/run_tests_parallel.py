@@ -112,7 +112,13 @@ def _runner_scratch_root() -> str:
 
 
 # Default test discovery roots.
-_DEFAULT_ROOTS = ["tests"]
+#   tests/         — the suite proper.
+#   scripts/tests/ — tests for the shipped release/bundle/CI tooling, kept
+#                    beside the modules they pin (scripts/_host_git.py's guard
+#                    tests live there so the resolver and its proof ship and
+#                    move together). Only `test_*.py` is discovered, so the
+#                    PowerShell suites in that directory are unaffected.
+_DEFAULT_ROOTS = ["tests", "scripts/tests"]
 
 # Directories to skip during discovery — these suites require real
 # external services (a model gateway, a docker daemon with a prebuilt
