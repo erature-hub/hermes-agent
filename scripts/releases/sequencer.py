@@ -23,6 +23,15 @@ from scripts.releases.versioning import (
     tag_record, version_from_tag,
 )
 
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
+# argv[0] the call sites below name git with. `output()` resolves it through
+# `_host_git.run_git`, so this program name never reaches CreateProcess.
+GIT = "git"
+
 MAX_ATTEMPTS = 3
 CLAIM_GRACE = timedelta(hours=1)
 
@@ -95,6 +104,18 @@ def plan(claims: list[dict], *, head: str | None,
 
 
 def output(argv: list[str]) -> str:
+    """Run one child and return its stripped stdout.
+
+    ``argv[0]`` names the program: git goes through the shared resolver (a bare
+    ``"git"`` dies with WinError 5 under an MSIX PATH), everything else spawns
+    as before. A spawn failure raises ``_host_git.GitUnavailable``, which
+    ``main()`` logs and re-raises — the sequencer never advances a channel from
+    state it could not read. A non-zero exit still raises ``CalledProcessError``.
+    """
+    if argv and argv[0] == GIT:
+        return _host_git.run_git(
+            argv[1:], text=True, encoding="utf-8", check=True
+        ).stdout.strip()
     return subprocess.check_output(argv, text=True, encoding="utf-8").strip()
 
 
@@ -200,7 +221,7 @@ def _remote_tags(run=output) -> dict[str, dict[str, str]]:
     """
     refs: dict[str, dict[str, str]] = {}
     for line in run([
-        "git", "ls-remote", "--tags", "origin",
+        GIT, "ls-remote", "--tags", "origin",
         "refs/tags/v*", "refs/tags/rc.*", "refs/tags/abandoned-rc.*",
     ]).splitlines():
         sha, ref = line.split()
@@ -213,11 +234,11 @@ def _remote_tags(run=output) -> dict[str, dict[str, str]]:
 
 
 def _tag_message(tag: str, expected_object: str, run=output) -> dict:
-    local_object = run(["git", "rev-parse", f"refs/tags/{tag}"])
-    if local_object != expected_object or run(["git", "cat-file", "-t", local_object]) != "tag":
+    local_object = run([GIT, "rev-parse", f"refs/tags/{tag}"])
+    if local_object != expected_object or run([GIT, "cat-file", "-t", local_object]) != "tag":
         raise ValueError(f"{tag} differs from its remote annotated object")
     try:
-        message = tag_record(run(["git", "tag", "-l", tag, "--format=%(contents)"]))
+        message = tag_record(run([GIT, "tag", "-l", tag, "--format=%(contents)"]))
     except json.JSONDecodeError as error:
         raise ValueError(f"{tag} metadata is invalid") from error
     if not isinstance(message, dict):
@@ -231,7 +252,7 @@ def discover(repository: str, run=output) -> list[dict]:
 
     log("Fetching stable receipt tags, attempt refs and abandon markers from origin")
     run([
-        "git", "fetch", "origin", "+refs/tags/v*:refs/tags/v*",
+        GIT, "fetch", "origin", "+refs/tags/v*:refs/tags/v*",
         "+refs/tags/rc.*:refs/tags/rc.*",
         "+refs/tags/abandoned-rc.*:refs/tags/abandoned-rc.*",
     ])

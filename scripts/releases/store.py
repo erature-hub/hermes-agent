@@ -85,6 +85,16 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
+
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
+# argv[0] the git call sites here use. `_cli_run` resolves it through
+# `_host_git.run_git`, so this program name never reaches CreateProcess.
+GIT = "git"
 
 API_ROOT = "https://manage.devcenter.microsoft.com/v1.0/my"
 TOKEN_URL = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
@@ -105,7 +115,20 @@ class StoreError(RuntimeError):
 
 
 def _cli_run(argv: list[str]) -> str:
-    result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    """Run one child; a non-zero exit or an unspawnable git raises ``StoreError``.
+
+    A git that never ran must not read as "no abandon marker": this helper's
+    caller authorises deleting a Store submission from its answer.
+    """
+    if argv and argv[0] == GIT:
+        try:
+            result = _host_git.run_git(argv[1:], text=True, encoding="utf-8",
+                                       errors="replace", check=False)
+        except _host_git.GitUnavailable as exc:
+            raise StoreError(f"{' '.join(argv)} could not be spawned: {exc}") from exc
+    else:
+        result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", check=False)
     if result.returncode != 0:
         raise StoreError(f"{' '.join(argv)} failed: {result.stderr.strip()}")
     return result.stdout
@@ -155,7 +178,7 @@ def _is_abandoned(claim_tag: str) -> bool:
     claim = f"refs/tags/{claim_tag}^{{}}"
     marker = f"refs/tags/{marker_ref(*parsed)}^{{}}"
     refs = {ref: sha for sha, ref in (line.split() for line in _cli_run(
-        ["git", "ls-remote", "--tags", "origin", claim, marker]).splitlines())}
+        [GIT, "ls-remote", "--tags", "origin", claim, marker]).splitlines())}
     # A similarly named or foreign marker must never authorize deleting a submission.
     return bool(refs.get(claim) and refs.get(marker) == refs[claim])
 

@@ -30,13 +30,39 @@ import json
 import re
 import subprocess
 import sys
+from pathlib import Path
+
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
 
 SRC_DIRS = ("agent", "gateway", "hermes_cli", "tools", "tui_gateway", "cron", "acp_adapter", "plugins")
 _TEST_DEF_RE = re.compile(r"^\s*(?:async\s+)?def test_", re.MULTILINE)
 
 
+class SurfaceUnavailable(RuntimeError):
+    """git could not be spawned, so the surface could not be read at all.
+
+    Distinct from an empty diff: every reader here treats "no output" as "no
+    change", which is exactly the clean verdict this must never fabricate.
+    """
+
+
+def _cp(args: tuple[str, ...], **kwargs) -> subprocess.CompletedProcess:
+    """Run one git command; a spawn failure raises :class:`SurfaceUnavailable`."""
+    try:
+        return _host_git.run_git(args, check=False, **kwargs)
+    except _host_git.GitUnavailable as exc:
+        raise SurfaceUnavailable(str(exc)) from exc
+
+
+def _run(args: tuple[str, ...], **kwargs) -> str:
+    return _cp(args, text=True, encoding="utf-8", errors="replace", **kwargs).stdout
+
+
 def _git(*args: str) -> str:
-    return subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False).stdout
+    return _run(args)
 
 
 def _changed_py(base: str, head: str) -> list[tuple[str, str]]:
@@ -56,7 +82,7 @@ def _changed_py(base: str, head: str) -> list[tuple[str, str]]:
 
 
 def _show(rev: str, path: str) -> str | None:
-    r = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    r = _cp(("show", f"{rev}:{path}"), text=True, encoding="utf-8", errors="replace")
     return r.stdout if r.returncode == 0 else None
 
 
@@ -171,8 +197,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--strict", action="store_true", help="exit 1 on any finding")
     ap.add_argument("--json", dest="json_out", help="also write the report as JSON")
     args = ap.parse_args(argv)
+    try:
+        return _main(args)
+    except SurfaceUnavailable as exc:
+        print(f"public-surface: git could not be spawned ({exc}); refusing to report a clean diff",
+              file=sys.stderr)
+        return 2
+
+
+def _main(args: argparse.Namespace) -> int:
     for ref in (args.base, args.head):
-        if subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], capture_output=True, check=False).returncode != 0:
+        if _cp(("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")).returncode != 0:
             print(f"public-surface: cannot resolve ref {ref!r} (fetch it first); refusing to report a clean diff", file=sys.stderr)
             return 2
     base = _git("merge-base", args.base, args.head).strip()

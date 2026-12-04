@@ -6,14 +6,26 @@ choose. It lists the reachable tags and keeps the highest final release.
 """
 from __future__ import annotations
 
-import subprocess
+import sys
 from pathlib import Path
 
 from scripts.releases.versioning import version_from_tag
 
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
 
 def _git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(["git", *args], cwd=repo, text=True, encoding="utf-8").strip()
+    """Stripped stdout of one git command, spawned through the shared resolver.
+
+    A spawn failure raises :class:`_host_git.GitUnavailable` (a ``RuntimeError``):
+    :func:`dev_version` reports no version rather than an invented one. A
+    non-zero exit keeps raising ``CalledProcessError`` — "git ran and said no"
+    is a different fact from "git never ran", and callers distinguish them.
+    """
+    return _host_git.run_git(args, cwd=repo, text=True, encoding="utf-8", check=True).stdout.strip()
 
 
 class NoReleaseTag(ValueError):
@@ -34,8 +46,12 @@ def dev_version(repo: Path) -> str:
 
 
 if __name__ == "__main__":
-    # Packagers stamp a commit-only identity when no release is reachable.
+    # Packagers stamp a commit-only identity when no release is reachable. A git
+    # that could not be spawned is NOT that case: it must never look like one.
     try:
         print(dev_version(Path.cwd()))
     except NoReleaseTag:
         pass
+    except _host_git.GitUnavailable as exc:
+        print(f"ERROR: git could not be spawned ({exc}); the dev version is unknown", file=sys.stderr)
+        raise SystemExit(2) from exc

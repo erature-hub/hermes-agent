@@ -23,6 +23,15 @@ from scripts.releases.versioning import (
     outstanding_attempts, parse_attempt_ref, parse_marker_ref,
 )
 
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
+# argv[0] the call sites below name git with. `_git()` resolves it through
+# `_host_git.run_git`, so this program name never reaches CreateProcess.
+GIT = "git"
+
 WORKFLOW = "stable-release.yml"
 # A fetch refspec may hold one ``*``; the parsers filter what the globs over-match.
 _ATTEMPT_GLOBS = ("rc.*", "abandoned-rc.*")
@@ -35,7 +44,17 @@ class ReleaseRefused(RuntimeError):
 
 
 def _git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(["git", *args], cwd=repo, text=True, encoding="utf-8").strip()
+    """Stripped stdout of one git command, spawned through the shared resolver.
+
+    A spawn failure becomes :class:`ReleaseRefused`: "the release state is
+    unknown" is a refusal, never a clean "no outstanding attempt". A non-zero
+    exit still raises ``CalledProcessError``.
+    """
+    try:
+        return _host_git.run_git(args, cwd=repo, text=True, encoding="utf-8",
+                                 check=True).stdout.strip()
+    except _host_git.GitUnavailable as exc:
+        raise ReleaseRefused(f"git could not be spawned ({exc}); the release state is unknown") from exc
 
 
 def _claims(repo: Path, remote: str) -> list[str]:
@@ -75,7 +94,12 @@ def _require_release_line(repo: Path, commit: str) -> None:
 
 
 def _claim_collision(repo: Path, remote: str, tag: str, error: Exception) -> ReleaseRefused:
-    subprocess.run(["git", "tag", "--delete", tag], cwd=repo, capture_output=True, check=False)
+    try:
+        # Best-effort cleanup of a local-only tag; it cannot change the refusal
+        # this function returns, so an unspawnable git is not reported here.
+        _host_git.run_git(("tag", "--delete", tag), cwd=repo, check=False)
+    except _host_git.GitUnavailable:
+        pass
     try:
         _git(repo, "fetch", remote, f"+refs/tags/{tag}:refs/tags/{tag}")
         details = _git(
@@ -157,8 +181,13 @@ def _require_ancestry(repo: Path, commit: str, published_commit: str | None) -> 
     """A new attempt descends from the published stable head; abandoned attempts do not bind it."""
     if published_commit is None:
         return
-    ancestor = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", published_commit, commit], cwd=repo, capture_output=True, check=False)
+    try:
+        ancestor = _host_git.run_git(
+            ("merge-base", "--is-ancestor", published_commit, commit), cwd=repo, check=False)
+    except _host_git.GitUnavailable as exc:
+        # "could not ask" is not "does not descend": refuse rather than report a
+        # false ancestry verdict either way.
+        raise ReleaseRefused(f"cannot verify ancestry: git could not be spawned ({exc})") from exc
     if ancestor.returncode != 0:
         raise ReleaseRefused(
             f"{commit} does not descend from the published stable head {published_commit}")
@@ -187,9 +216,13 @@ def _changelog(repo: Path, repository: str, *, commit: str, tag: str, version: s
 
     published_version, base = published
     receipt = f"v{published_version}"
-    if base is None and subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{receipt}^{{commit}}"],
-            cwd=repo, capture_output=True, check=False).returncode == 0:
+    try:
+        found = _host_git.run_git(
+            ("rev-parse", "--verify", "--quiet", f"refs/tags/{receipt}^{{commit}}"),
+            cwd=repo, check=False).returncode == 0
+    except _host_git.GitUnavailable as exc:
+        raise ReleaseRefused(f"cannot resolve the receipt tag: git could not be spawned ({exc})") from exc
+    if base is None and found:
         # Before the first publication the seed version's tag is the base.
         base = receipt
     commits = release_script.get_commits(since_tag=base, until=commit, cwd=repo)
@@ -292,13 +325,16 @@ def release(commit: str, *, bump: str, repo: Path, remote: str, repository: str,
         "lanesRevision": lane_set.LANES_REVISION,
         "claimEpoch": claim_epoch,
     }, sort_keys=True, separators=(",", ":"))
-    subprocess.check_output(
-        # -f replaces a local-only tag of this name (not a claim, so never on
-        # the remote); the push below stays non-forcing.
-        ["git", "tag", "-f", "-a", tag, commit, "-m", claim], cwd=repo,
-        text=True, encoding="utf-8",
-        env={**os.environ, "GIT_COMMITTER_DATE": f"@{claim_epoch} +0000"},
-    )
+    try:
+        _host_git.run_git(
+            # -f replaces a local-only tag of this name (not a claim, so never on
+            # the remote); the push below stays non-forcing.
+            ("tag", "-f", "-a", tag, commit, "-m", claim), cwd=repo,
+            text=True, encoding="utf-8", check=True,
+            env={**os.environ, "GIT_COMMITTER_DATE": f"@{claim_epoch} +0000"},
+        )
+    except _host_git.GitUnavailable as exc:
+        raise ReleaseRefused(f"cannot cut the claim tag: git could not be spawned ({exc})") from exc
     try:
         _git(repo, "push", remote, f"refs/tags/{tag}")
     except subprocess.CalledProcessError as error:

@@ -6,11 +6,21 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tomllib
 from datetime import datetime, timezone, UTC
 from pathlib import Path
 
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
 WORKFLOW = "desktop-bundled-release.yml"
+
+# argv[0] the call sites below name git with. `output()` resolves it through
+# `_host_git.run_git`, so this program name never reaches CreateProcess.
+GIT = "git"
 
 
 def require_commit(value: str) -> str:
@@ -20,6 +30,18 @@ def require_commit(value: str) -> str:
 
 
 def output(argv: list[str], repo: Path | None = None) -> str:
+    """Run one child in ``repo`` and return its stripped stdout.
+
+    ``argv[0]`` names the program: git goes through the shared resolver (a bare
+    ``"git"`` dies with WinError 5 under an MSIX PATH), everything else spawns
+    as before. A spawn failure raises ``_host_git.GitUnavailable`` — every
+    caller here treats "could not read" as a failed build, never as an empty
+    answer. A non-zero exit still raises ``CalledProcessError``.
+    """
+    if argv and argv[0] == GIT:
+        return _host_git.run_git(
+            argv[1:], cwd=repo, text=True, encoding="utf-8", check=True, timeout=60
+        ).stdout.strip()
     return subprocess.check_output(argv, cwd=repo, text=True, encoding="utf-8", timeout=60).strip()
 
 
@@ -27,8 +49,8 @@ def require_pushed(commit: str, remote: str, repo: Path | None = None, *, run=ou
     """Require ancestry from a branch or tag currently advertised by this remote."""
     require_commit(commit)
     advertised = {line.split()[0] for line in run(
-        ["git", "ls-remote", remote, "refs/heads/*", "refs/tags/*"], repo).splitlines()}
-    containing = set(run(["git", "for-each-ref", f"--contains={commit}", "--format=%(objectname)",
+        [GIT, "ls-remote", remote, "refs/heads/*", "refs/tags/*"], repo).splitlines()}
+    containing = set(run([GIT, "for-each-ref", f"--contains={commit}", "--format=%(objectname)",
                           f"refs/remotes/{remote}/", "refs/tags/"], repo).splitlines())
     if not advertised.intersection(containing):
         raise ValueError(f"Commit {commit} is not reachable from a pushed branch or tag on {remote}")
@@ -36,7 +58,7 @@ def require_pushed(commit: str, remote: str, repo: Path | None = None, *, run=ou
 
 def version_at(repo: Path | None, commit: str, *, run=output) -> str:
     require_commit(commit)
-    document = tomllib.loads(run(["git", "show", f"{commit}:pyproject.toml"], repo))
+    document = tomllib.loads(run([GIT, "show", f"{commit}:pyproject.toml"], repo))
     version = document["project"]["version"]
     if not isinstance(version, str) or not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version):
         raise ValueError("Commit packaging requires project.version=X.Y.Z")
@@ -101,10 +123,10 @@ def _verify_receipt(tag: str, commit: str, record: dict, *, run, repo: Path | No
     # of scripts/releases alone, without the application package.
     from scripts.releases.versioning import tag_record
 
-    tag_object = run(["git", "rev-parse", f"refs/tags/{tag}"], repo)
-    if (run(["git", "cat-file", "-t", tag_object], repo) != "tag"
-            or run(["git", "rev-parse", f"refs/tags/{tag}^{{commit}}"], repo) != commit
-            or tag_record(run(["git", "tag", "-l", tag, "--format=%(contents)"], repo)) != record):
+    tag_object = run([GIT, "rev-parse", f"refs/tags/{tag}"], repo)
+    if (run([GIT, "cat-file", "-t", tag_object], repo) != "tag"
+            or run([GIT, "rev-parse", f"refs/tags/{tag}^{{commit}}"], repo) != commit
+            or tag_record(run([GIT, "tag", "-l", tag, "--format=%(contents)"], repo)) != record):
         raise ValueError("Build receipt tag differs from this run")
 
 
@@ -139,18 +161,18 @@ def publish_receipt(kind: str, env: dict[str, str], *, version: str, commit: str
     }
     ref = f"refs/tags/{tag}"
     remote = {}
-    for line in run(["git", "ls-remote", "origin", ref, f"{ref}^{{}}"], repo).splitlines():
+    for line in run([GIT, "ls-remote", "origin", ref, f"{ref}^{{}}"], repo).splitlines():
         sha, name = line.split()
         remote[name] = sha
     if remote:
         if set(remote) != {ref, f"{ref}^{{}}"} or remote[f"{ref}^{{}}"] != commit:
             raise ValueError("Remote build receipt tag custody changed")
-        run(["git", "fetch", "--force", "origin", f"+{ref}:{ref}"], repo)
+        run([GIT, "fetch", "--force", "origin", f"+{ref}:{ref}"], repo)
         _verify_receipt(tag, commit, record, run=run, repo=repo)
         return record
 
     try:
-        local = run(["git", "rev-parse", "--verify", ref], repo)
+        local = run([GIT, "rev-parse", "--verify", ref], repo)
     except subprocess.CalledProcessError:
         local = ""
     if local:
@@ -158,21 +180,21 @@ def publish_receipt(kind: str, env: dict[str, str], *, version: str, commit: str
     else:
         message = json.dumps(record, sort_keys=True, separators=(",", ":"))
         run([
-            "git", "-c", "user.name=Hermes Build Receipt",
+            GIT, "-c", "user.name=Hermes Build Receipt",
             "-c", "user.email=actions@users.noreply.github.com",
             "tag", "-a", tag, commit, "-m", message,
         ], repo)
     try:
-        run(["git", "push", "origin", ref], repo)
+        run([GIT, "push", "origin", ref], repo)
     except subprocess.CalledProcessError:
         pass
     remote = {}
-    for line in run(["git", "ls-remote", "origin", ref, f"{ref}^{{}}"], repo).splitlines():
+    for line in run([GIT, "ls-remote", "origin", ref, f"{ref}^{{}}"], repo).splitlines():
         sha, name = line.split()
         remote[name] = sha
     if set(remote) != {ref, f"{ref}^{{}}"} or remote[f"{ref}^{{}}"] != commit:
         raise ValueError("Build receipt tag was not published exactly")
-    run(["git", "fetch", "--force", "origin", f"+{ref}:{ref}"], repo)
+    run([GIT, "fetch", "--force", "origin", f"+{ref}:{ref}"], repo)
     _verify_receipt(tag, commit, record, run=run, repo=repo)
     return record
 
@@ -180,8 +202,8 @@ def publish_receipt(kind: str, env: dict[str, str], *, version: str, commit: str
 def resolve_revision(rev: str, remote: str, repo: Path) -> str:
     if not isinstance(rev, str) or not rev or rev.startswith("-"):
         raise ValueError("Commit builds require a Git revision")
-    output(["git", "fetch", "--quiet", remote], repo)
-    commit = require_commit(output(["git", "rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}"], repo))
+    output([GIT, "fetch", "--quiet", remote], repo)
+    commit = require_commit(output([GIT, "rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}"], repo))
     require_pushed(commit, remote, repo)
     return commit
 
@@ -230,7 +252,7 @@ def cmd_build_commit(args) -> None:
         print("Wait for that workflow to finish. It builds this commit and uploads the bundles.")
         print(f"The builds page is {page}.")
         print("This build does not publish a release and does not move a channel.")
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError, _host_git.GitUnavailable) as exc:
         stderr = ""
         if isinstance(exc, subprocess.CalledProcessError):
             # check_output failures carry no captured stderr; don't mask the
@@ -245,7 +267,12 @@ def main() -> None:
     if sys.argv[1:] not in (["admit"], ["receipt"]):
         raise SystemExit("usage: python -m scripts.releases.commit_build {admit|receipt}")
     env = dict(os.environ)
-    values = admit(env)
+    try:
+        values = admit(env)
+    except _host_git.GitUnavailable as exc:
+        # ad·mit reads refs and tags; with no git there is no admitted commit,
+        # and an empty answer would dispatch a build of nothing.
+        raise SystemExit(f"release: commit build refused: git could not be spawned ({exc})") from exc
     if sys.argv[1:] == ["admit"]:
         with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
             stream.write("".join(f"{key}={value}\n" for key, value in values.items()))

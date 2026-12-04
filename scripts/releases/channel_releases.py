@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from datetime import datetime, timezone, UTC
 
@@ -19,6 +20,15 @@ from scripts.releases.desktop_targets import MANIFEST_PLATFORM, MANIFEST_TARGETS
 from scripts.releases.channels import ChannelPublisher, R2ChannelStore
 from scripts.releases.progress import log
 from scripts.releases.versioning import parse_attempt_ref
+
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
+# argv[0] the git call sites here use. Their `run` seam defaults to
+# `stable.output`, which resolves git through `_host_git.run_git`.
+GIT = "git"
 
 CANARY_NEEDS = ("validate", "build-win32-x64", "build-win32-arm64",
                 "build-darwin-arm64",
@@ -153,7 +163,7 @@ def admit_transaction(policy: str, env: dict, *, require_published: bool = False
             # release tag env carries the attempt ref, so patch the payload tag.
             _verified_tag, verified_commit, _claim = stable.final_context(
                 {**env, "RELEASE_TAG": f"v{parse_attempt_ref(tag)[0]}"}, run=run)
-        except (ValueError, subprocess.CalledProcessError) as error:
+        except (ValueError, subprocess.CalledProcessError, _host_git.GitUnavailable) as error:
             raise ChannelError(str(error)) from error
         return tag, verified_commit
     elif policy == "canary-release":
@@ -170,17 +180,20 @@ def admit_transaction(policy: str, env: dict, *, require_published: bool = False
     commit = require_commit(env.get("RELEASE_COMMIT"))
     expected_object = require_commit(env.get("RELEASE_TAG_OBJECT"))
     try:
-        local_object = run(["git", "rev-parse", f"refs/tags/{tag}^{{tag}}"])
+        local_object = run([GIT, "rev-parse", f"refs/tags/{tag}^{{tag}}"])
     except subprocess.CalledProcessError as error:
         raise ChannelError("Canary release tag must be annotated") from error
-    actual = run(["git", "rev-parse", f"refs/tags/{tag}^{{commit}}"])
+    except _host_git.GitUnavailable as error:
+        # "could not read the tag" is not "the tag is fine": refuse the head.
+        raise ChannelError(f"git could not be spawned ({error})") from error
+    actual = run([GIT, "rev-parse", f"refs/tags/{tag}^{{commit}}"])
     remote = dict(line.split()[::-1] for line in run(
-        ["git", "ls-remote", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"] ).splitlines())
+        [GIT, "ls-remote", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"] ).splitlines())
     if (local_object != expected_object or actual != commit
             or remote.get(f"refs/tags/{tag}") != expected_object
             or remote.get(f"refs/tags/{tag}^{{}}") != commit):
         raise ChannelError("Canary release tag moved")
-    run(["git", "merge-base", "--is-ancestor", commit, f"origin/{default}"])
+    run([GIT, "merge-base", "--is-ancestor", commit, f"origin/{default}"])
     release = json.loads(run(["gh", "release", "view", tag, "--repo", repository,
                               "--json", "tagName,isDraft,isPrerelease"]))
     if (release.get("tagName") != tag or not isinstance(release.get("isDraft"), bool)

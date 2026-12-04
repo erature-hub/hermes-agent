@@ -18,6 +18,14 @@ from pm.registry import get_package, walk
 from pm.store import current_target
 from pm.testenv import DEVELOPER_TOOLS
 
+# Shared WinError-5 guard. ``scripts/`` is also deployed flat into
+# ~/.hermes/scripts, so import it by location instead of an import root.
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
+
 def _bundle_package_names() -> list[str]:
     names = [
         n
@@ -178,6 +186,22 @@ def prepare_native(*, out: Path, ref: str, source: Path, cache: Path,
                                cache=Path(cache).absolute(), tools=tools, env=env)
 
 
+def _revision_at(source: Path, ref: str) -> str:
+    """The exact commit ``ref`` resolves to in ``source``.
+
+    Spawned through the shared resolver. A spawn failure raises a
+    ``RuntimeError``: with no revision there is no payload, and staging
+    whatever HEAD happens to be would seal the wrong source.
+    """
+    try:
+        return _host_git.run_git(
+            ("rev-parse", "--verify", f"{ref}^{{commit}}"), cwd=source,
+            text=True, encoding="utf-8", check=True).stdout.strip()
+    except _host_git.GitUnavailable as exc:
+        raise RuntimeError(
+            f"cannot resolve {ref!r} in {source}: git could not be spawned ({exc})") from exc
+
+
 def _prepare_native(*, out: Path, ref: str, source: Path, cache: Path,
                     tools: Path | None, env: dict | None) -> Path:
     from pm import paths
@@ -187,9 +211,7 @@ def _prepare_native(*, out: Path, ref: str, source: Path, cache: Path,
     store_dir.mkdir(parents=True, exist_ok=True)
     repo_dir = out / "hermes-agent"
     from scripts.bundles.payload import INERT_SNAPSHOT_DIRS, snapshot
-    revision = subprocess.check_output(
-        ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=source,
-        text=True, encoding="utf-8").strip()
+    revision = _revision_at(source, ref)
     with _phase(f"staging repo snapshot ({ref})"):
         snapshot(source, revision, repo_dir, exclude=INERT_SNAPSHOT_DIRS)
     # PM's provider code reads its adjacent lock. Never combine that tool graph

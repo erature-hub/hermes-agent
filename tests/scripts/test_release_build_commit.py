@@ -30,6 +30,9 @@ def fixture_repo(tmp_path):
     git(repo, 'push', '-q', 'origin', 'main')
     git(repo, 'remote', 'set-url', 'origin', 'https://github.com/fixture-owner/fixture-repo.git')
     shutil.copytree(ROOT / 'scripts/releases', repo / 'scripts/releases')
+    # The release package spawns git through the shared WinError-5 guard, a
+    # sibling module of `scripts/releases`; the fixture must carry it too.
+    shutil.copy2(ROOT / 'scripts/_host_git.py', repo / 'scripts/_host_git.py')
     for relative in ('scripts/release.py', 'scripts/release-content-types.json',
                      'hermes_cli/__init__.py', 'hermes_cli/update_channel.py',
                      'hermes_cli/release_channels.py',
@@ -60,14 +63,18 @@ def run(argv, *args, **kwargs):
         else:
             raise AssertionError(argv)
         return subprocess.CompletedProcess(argv, 0, stdout=value, stderr='')
-    assert argv and argv[0] == 'git', f'unexpected external command: {argv}'
+    assert argv and pathlib.Path(argv[0]).name.lower() in ('git', 'git.exe'), f'unexpected external command: {argv}'
+    # The product resolves git itself (a bare name dies with WinError 5 on an
+    # MSIX PATH), so the probe accepts the resolved path and rejects a
+    # packaged-app one.
+    assert 'windowsapps' not in str(argv[0]).lower(), argv
     assert pathlib.Path(kwargs.get('cwd') or pathlib.Path.cwd()).resolve() == root.resolve()
     if argv[1] in ('fetch', 'ls-remote'):
         # Only the transport points at a local fixture. Identity reads stay real.
         rewrites = ['-c', 'url.' + os.environ['PROBE_REMOTE'] + '.insteadOf=https://github.com/fixture-owner/fixture-repo.git']
         if os.environ.get('PROBE_UPSTREAM_URL'):
             rewrites += ['-c', 'url.' + os.environ['PROBE_REMOTE'] + '.insteadOf=' + os.environ['PROBE_UPSTREAM_URL']]
-        argv = ['git', *rewrites, *argv[1:]]
+        argv = [argv[0], *rewrites, *argv[1:]]
     return actual(argv, *args, **kwargs)
 subprocess.run = run
 if sys.argv[2] == 'admit':

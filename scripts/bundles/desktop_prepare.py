@@ -11,7 +11,6 @@ from copy import deepcopy
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,9 +19,26 @@ if str(ROOT) not in sys.path:
 
 from scripts.releases.versioning import parse_attempt_ref
 
+# Shared WinError-5 guard. ``scripts/`` is also deployed flat into
+# ~/.hermes/scripts, so import it by location instead of an import root.
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
 
 def git(source: Path, *args: str) -> str:
-    return subprocess.check_output(["git", *args], cwd=source, text=True, encoding="utf-8").rstrip("\r\n")
+    """Run git in ``source`` and return its output minus trailing newlines.
+
+    Spawned through the shared resolver: a bare ``"git"`` dies with WinError 5
+    under an MSIX PATH. A spawn failure raises ``_host_git.GitUnavailable`` (a
+    ``RuntimeError``) so the preparation worker exits non-zero instead of
+    reporting a clean checkout it never managed to read. A non-zero git exit
+    still raises ``CalledProcessError``.
+    """
+    return _host_git.run_git(
+        args, cwd=source, text=True, encoding="utf-8", check=True
+    ).stdout.rstrip("\r\n")
 
 
 def require_source(source: Path, commit: str) -> None:

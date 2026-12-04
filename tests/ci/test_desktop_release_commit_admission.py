@@ -75,6 +75,9 @@ def test_trusted_dispatch_admits_a_pushed_feature_without_switching_checkout(tmp
     _git('fetch', 'origin', cwd=clone)
     source = Path(__file__).resolve().parents[2] / 'scripts/releases'
     shutil.copytree(source, clone / 'scripts/releases', ignore=shutil.ignore_patterns('__pycache__'))
+    # The release package spawns git through the shared WinError-5 guard, a
+    # sibling module of `scripts/releases`; the fixture must carry it too.
+    shutil.copy2(source.parent / '_host_git.py', clone / 'scripts/_host_git.py')
     helper = clone / 'test-bin'
     helper.mkdir()
     permission_log = clone / 'permission.jsonl'

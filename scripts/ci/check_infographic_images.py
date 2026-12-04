@@ -12,7 +12,8 @@ It matches on the IMAGE, not on a directory name: keying it to ``infographic/`` 
 infographic-ish segment, in any spelling, at any depth. ``docs/assets`` and ``website/``
 legitimately hold product imagery referenced from shipped docs pages and never match.
 
-Exit codes: 0 = none tracked, 1 = at least one tracked infographic image.
+Exit codes: 0 = none tracked, 1 = at least one tracked infographic image,
+2 = git could not be spawned (the tracked-file list is unknown).
 """
 
 from __future__ import annotations
@@ -21,6 +22,11 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -57,15 +63,32 @@ To fix:
   # then embed the provider URL in the PR description"""
 
 
+class GitFailed(RuntimeError):
+    """git could not be spawned, so the tracked-file list is unknown.
+
+    An empty list means "none tracked" — a PASS — so it must never stand in
+    for a listing that was never produced.
+    """
+
+
 def tracked_infographic_images() -> list[str]:
-    listing = subprocess.run(("git", "ls-files", "-z"), stdout=subprocess.PIPE, check=False,
-                             stdin=subprocess.DEVNULL, timeout=120).stdout.decode("utf-8", "surrogateescape")
+    try:
+        listing = _host_git.run_git(("ls-files", "-z"), capture_output=False,
+                                    stdout=subprocess.PIPE, check=False,
+                                    stdin=subprocess.DEVNULL,
+                                    timeout=120).stdout.decode("utf-8", "surrogateescape")
+    except _host_git.GitUnavailable as exc:
+        raise GitFailed(str(exc)) from exc
     return [path for path in listing.split("\0")
             if INFOGRAPHIC_SEGMENT.search(path) and RASTER_IMAGE.search(path)]
 
 
 def main() -> int:
-    offenders = tracked_infographic_images()
+    try:
+        offenders = tracked_infographic_images()
+    except GitFailed as exc:
+        print(f"::error::git could not be spawned ({exc}); tracked images are unknown")
+        return 2
     if not offenders:
         print("::notice::No committed PR-infographic images.")
         publish([])

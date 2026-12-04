@@ -469,6 +469,11 @@ select = [
 "apps/desktop/electron/fixtures/**" = ["TID251"]
 "pm/**" = ["TID251"]
 "tests/pm/**" = ["TID251"]
+# The shared Windows git-spawn guard is kept BYTE-IDENTICAL to its host copy
+# (~/.hermes/scripts/_host_git.py) so the cron fleet and the packaged tooling
+# cannot drift into two resolvers; it deliberately forwards the caller's `check`
+# to subprocess.run instead of inventing one.
+"scripts/_host_git.py" = ["PLW1510"]
 
 [lint.mccabe]
 max-complexity = 20

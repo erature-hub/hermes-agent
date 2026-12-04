@@ -11,7 +11,8 @@ subdirectory hint is also capped by ``_MAX_HINT_CHARS`` in ``agent/subdirectory_
 from the source here so the two can never drift. Shrink a file (move long form to the developer
 guide or a sibling doc) instead of raising any number.
 
-Exit codes: 0 = all within their caps, 1 = a file or chain is over (paths and sizes printed).
+Exit codes: 0 = all within their caps, 1 = a file or chain is over (paths and sizes printed),
+2 = git could not be spawned (the tracked inventory is unknown, not empty).
 """
 
 from __future__ import annotations
@@ -20,6 +21,11 @@ import ast
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
+
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
 
 ROOT_MAX_CHARS = 12_000
 CHAIN_MAX_CHARS = 30_000
@@ -40,10 +46,16 @@ def _chain(rel: str, sizes: dict[str, int]) -> list[str]:
 
 def main(repo: Path) -> int:
     hint_cap = _int_constant(repo / "agent" / "subdirectory_hints.py", "_MAX_HINT_CHARS")
-    tracked = subprocess.run(
-        ["git", "ls-files", "-z", "--", "AGENTS.md", "*/AGENTS.md"], cwd=repo, capture_output=True,
-        check=True, stdin=subprocess.DEVNULL, timeout=60,
-    ).stdout.decode("utf-8").split("\0")
+    try:
+        tracked = _host_git.run_git(
+            ("ls-files", "-z", "--", "AGENTS.md", "*/AGENTS.md"), cwd=repo,
+            check=True, stdin=subprocess.DEVNULL, timeout=60,
+        ).stdout.decode("utf-8").split("\0")
+    except _host_git.GitUnavailable as exc:
+        # An empty inventory would report "every cap is fine" for a tree this
+        # check never managed to read.
+        print(f"check_agents_md_size: git could not be spawned ({exc})", file=sys.stderr)
+        return 2
     sizes = {rel: len((repo / rel).read_text(encoding="utf-8-sig")) for rel in filter(None, tracked)}
     over = []
     for rel, size in sorted(sizes.items()):
