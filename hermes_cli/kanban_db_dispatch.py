@@ -129,6 +129,15 @@ class DispatchResult:
     Code terminal like ``orion-cc``), not a Hermes profile. Expected steady-state
     on multi-lane setups, NOT operator-actionable; tracked apart so health
     telemetry can tell "stuck" from "correctly idle"."""
+    dead_letter: list[tuple[str, str, Optional[str]]] = field(default_factory=list)
+    """``(task_id, unknown_assignee, dispatched_as)`` triples: ready cards whose
+    assignee names nothing anywhere on this host. ``dispatched_as`` is
+    ``kanban.default_assignee`` when the card was reattached and dispatched under
+    it this tick, ``None`` when it stayed in ``ready`` (no usable default, or a
+    shared board where another home owns the name). Operator-actionable: unlike
+    ``skipped_nonspawnable`` (a lane that pulls its own cards), nothing will ever
+    claim these until the assignment is fixed or rescued -- and one event per
+    card per tick is not a signal anyone reads."""
     skipped_per_profile_capped: list[tuple[str, str, int]] = field(default_factory=list)
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
@@ -185,6 +194,76 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     if pressure:
         parts.append(f"memory_pressure={pressure}")
     return ", ".join(parts)
+
+
+DEAD_LETTER_MAX_NAMES = 3
+
+
+def dead_letter_message(entries: Iterable[tuple[str, str, Optional[str]]]) -> str:
+    """The dead-letter line: ready cards assigned to a profile that exists nowhere.
+
+    A third kind of dispatcher complaint, distinct from the stuck line and from
+    "at capacity": nothing is saturated and nothing is broken — the cards name an
+    assignee no worker can ever be for. The only trace used to be one
+    ``skipped_nonspawnable`` event per card, which nobody reads: measured
+    2026-12-03, seven cards (one p0) had been parked since filing while the fleet
+    showed zero running and the queue was unreachable.
+
+    ``entries`` are ``(task_id, unknown_assignee, dispatched_as)`` triples.
+    Assignee names are what make the line actionable, so they are named (deduped,
+    bounded) rather than counted.
+    """
+    entries = list(entries)
+    named: list[str] = []
+    for _task_id, unknown, _target in entries:
+        if unknown not in named:
+            named.append(unknown)
+    shown = named[:DEAD_LETTER_MAX_NAMES]
+    extra = len(named) - len(shown)
+    who = ", ".join(repr(name) for name in shown) + (f" (+{extra} more)" if extra > 0 else "")
+    cards = ", ".join(entry[0] for entry in entries[:DEAD_LETTER_MAX_NAMES])
+    if len(entries) > DEAD_LETTER_MAX_NAMES:
+        cards += ", …"
+    rescued = [entry for entry in entries if entry[2]]
+    parked = [entry for entry in entries if not entry[2]]
+    parts = [
+        f"kanban dispatcher dead-letter: {len(entries)} ready card(s) ({cards}) assigned to"
+        f" {who} — no profile by that name exists on this host, so nothing ever claims them."
+    ]
+    if rescued:
+        targets = ", ".join(sorted({str(entry[2]) for entry in rescued}))
+        parts.append(
+            f" {len(rescued)} reattached to {targets} and dispatched"
+            f" (each carries an `assigned` event naming the old value)."
+        )
+    if parked:
+        parts.append(
+            f" {len(parked)} stayed in ready with no owner to reattach them to"
+            f" (no claimable kanban.default_assignee, or a board shared across homes"
+            f" — kanban.dispatch_profiles)."
+        )
+    parts.append(
+        " Fix the assignee where the card is created: it must name a profile on the host"
+        " that runs it."
+    )
+    return "".join(parts)
+
+
+def describe_dead_letters(results: Iterable[Optional["DispatchResult"]]) -> str:
+    """One line naming this tick's dead-letter cards, or ``""`` when there are none.
+
+    Read by both dispatcher surfaces — the embedded gateway dispatcher and the
+    standalone ``hermes kanban daemon`` — next to the stuck/capacity lines, so a
+    permanently unroutable card is alarmed instead of waiting in silence while
+    the rest of the fleet is busy (#122422 follow-through).
+    """
+    entries = [
+        entry
+        for res in results
+        if res is not None
+        for entry in getattr(res, "dead_letter", ())
+    ]
+    return dead_letter_message(entries) if entries else ""
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -2125,6 +2204,8 @@ def _dispatch_lane_task(
     spawn_fn,
     per_profile_cap: Optional[int],
     per_profile_running: dict[str, int],
+    default_assignee: Optional[str] = None,
+    shared_board: bool = False,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -2137,16 +2218,27 @@ def _dispatch_lane_task(
     # it by assigning a profile, and health telemetry suppresses "stuck" for it.
     profile_exists = _profile_exists_fn()
     if profile_exists is not None and not profile_exists(assignee):
-        result.skipped_nonspawnable.append(task_id)
-        # Per-task diagnostic so ``show``/``tail`` name the missing profile instead of leaving
-        # the card in ``ready`` with zero board evidence (#122422). Unlike a respawn guard the
-        # condition never expires on its own, so write it once: a repeat only when something
-        # else happened on the card since (reassign, comment) — not one row per tick forever,
-        # and not one row per foreign home per tick on a shared board (#101015).
-        if not dry_run:
-            with _kb.write_txn(conn):
-                _kb.record_nonspawnable_skip(conn, task_id, assignee)
-        return False
+        # A name nobody on this host can resolve is a dead letter, not a lane to
+        # wait for: reattach it to kanban.default_assignee and dispatch it under
+        # that name this tick (kanban_db_dead_letter). A name that resolves
+        # somewhere -- a control-plane lane, a profile a plugin runs on another
+        # host, a home excluded by kanban.dispatch_profiles -- still parks.
+        reattached = _kbdl.reattach_dead_letter(
+            conn, task_id, assignee, default_assignee, result,
+            dry_run=dry_run, shared_board=shared_board,
+        )
+        if reattached is None:
+            result.skipped_nonspawnable.append(task_id)
+            # Per-task diagnostic so ``show``/``tail`` name the missing profile instead of leaving
+            # the card in ``ready`` with zero board evidence (#122422). Unlike a respawn guard the
+            # condition never expires on its own, so write it once: a repeat only when something
+            # else happened on the card since (reassign, comment) — not one row per tick forever,
+            # and not one row per foreign home per tick on a shared board (#101015).
+            if not dry_run:
+                with _kb.write_txn(conn):
+                    _kb.record_nonspawnable_skip(conn, task_id, assignee)
+            return False
+        assignee = reattached
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
     if per_profile_cap is not None:
@@ -2406,11 +2498,30 @@ def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
     return name
 
 
+def _claims_shared_board() -> bool:
+    """True when ``kanban.dispatch_profiles`` is present: a board shared across homes.
+
+    On such a board an assignee this home cannot resolve may belong to ANOTHER
+    home, so fail-closed "claims nothing it is not listed for" is the documented
+    contract (#110995). The dead-letter rescue must not rewrite those cards onto
+    this home's ``kanban.default_assignee`` -- that would be theft, not repair.
+    An unreadable config also answers True: no opinion, never a rewrite.
+    """
+    try:
+        from hermes_cli.profiles import normalize_profile_name
+    except Exception:
+        return True
+    return _dispatch_profile_allowlist(normalize_profile_name) is not None
+
+
 # The dispatch lock has been released here. Fire the tick observer strictly OUTSIDE the single-writer
 # critical section (#56066 sweeper finding / #64231 disposition): a slow subscriber must never extend the
 # lock hold and stall a sibling dispatcher's tick.
-def _note_unschedulable_assignees(conn, ready_rows, *, dry_run: bool) -> None:
-    """Record ready cards whose assignee no worker on this host can ever claim.
+def _note_unschedulable_assignees(
+    conn, ready_rows, *, default_assignee: Optional[str], shared_board: bool,
+    result: "DispatchResult", dry_run: bool,
+) -> dict[str, str]:
+    """Record rescue/parked ready cards whose assignee no worker here can claim.
 
     Separate from the lane loop on purpose: that loop runs only when the tick
     HAS spawn budget, so a saturated fleet never evaluates an assignee at all.
@@ -2427,15 +2538,35 @@ def _note_unschedulable_assignees(conn, ready_rows, *, dry_run: bool) -> None:
     that does exist but is not allowlisted here would be a lie in the payload.
     A host that cannot read its profiles root answers ``unverified``, and
     nothing is recorded.
+
+    A card whose assignee exists NOWHERE is rescued here, before the budget
+    gate, so a saturated fleet still routes it: the rewrite is bookkeeping, not a
+    spawn. Returns ``{task_id: assignee}`` for the rows the lane loop must
+    dispatch under their new name -- ``ready_rows`` is a snapshot read before
+    these writes, so its ``assignee`` column is already stale for them.
+
+    ``result.skipped_nonspawnable`` is deliberately NOT appended here: that bucket
+    has always meant "the lane loop evaluated this card and refused it", and the
+    no-budget tick must still report an empty one. The dead-letter bookkeeping
+    rides ``result.dead_letter`` instead, deduped against the lane loop's own pass.
     """
-    if dry_run:
-        return
+    rescued: dict[str, str] = {}
     for row in ready_rows:
         assignee = row["assignee"]
         if not assignee or _kb.assignee_lane_state(assignee) != _kb.LANE_UNKNOWN:
             continue
-        with _kb.write_txn(conn):
-            _kb.record_nonspawnable_skip(conn, row["id"], assignee)
+        task_id = row["id"]
+        reattached = _kbdl.reattach_dead_letter(
+            conn, task_id, assignee, default_assignee, result,
+            dry_run=dry_run, shared_board=shared_board,
+        )
+        if reattached is not None:
+            rescued[task_id] = reattached
+            continue
+        if not dry_run:
+            with _kb.write_txn(conn):
+                _kb.record_nonspawnable_skip(conn, task_id, assignee)
+    return rescued
 
 
 def _dispatch_once_locked(
@@ -2469,7 +2600,14 @@ def _dispatch_once_locked(
     # budget. On a saturated fleet the tick returns before that loop, so a
     # permanently-dead card waits with only the generic stranded_in_ready
     # diagnostic -- measured: 23 h on an assignee with no profile, at 6/6.
-    _note_unschedulable_assignees(conn, ready_rows, dry_run=dry_run)
+    # Resolved before the sweep: it decides whether a dead-letter card can be
+    # rescued onto the default rather than parked.
+    default_assignee = _resolve_default_assignee(default_assignee)
+    shared_board = _claims_shared_board()
+    dead_letter_rows = _note_unschedulable_assignees(
+        conn, ready_rows, default_assignee=default_assignee, shared_board=shared_board,
+        result=result, dry_run=dry_run,
+    )
 
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
@@ -2521,13 +2659,15 @@ def _dispatch_once_locked(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        default_assignee=default_assignee, shared_board=shared_board,
     )
-    default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
     for row in ready_rows:
         if ready_budget is not None and spawned >= ready_budget:
             break
-        row_assignee = row["assignee"]
+        # A card the pre-budget sweep rescued from a dead-letter assignee is
+        # dispatched under its new owner: the snapshot row still names the old one.
+        row_assignee = dead_letter_rows.get(row["id"]) or row["assignee"]
         if not row_assignee:
             # Honour kanban.default_assignee so an unassigned task doesn't
             # park in 'ready' forever.
@@ -3061,6 +3201,7 @@ def run_daemon(
 # module is fully populated before ``kanban_db`` imports from it.
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
+from hermes_cli import kanban_db_dead_letter as _kbdl
 from hermes_cli import kanban_db_workspace as _kbw
 # The dead worker's booking record lives beside the fence evidence that decides it
 # (late-bound: that module reaches back into this one inside functions).

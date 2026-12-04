@@ -202,7 +202,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     # nothing (broken profile, PATH drift, missing venv, credential loss) —
     # the per-task breaker auto-blocks quietly, so the operator needs a signal.
     HEALTH_WINDOW = 6  # ticks (default 30s at interval=5)
-    health_state = {"bad_ticks": 0, "last_warn_at": 0}
+    health_state = {"bad_ticks": 0, "last_warn_at": 0, "last_dead_letter_at": 0}
 
     def _ready_queue_nonempty() -> bool:
         """Is there a ready+assigned+unclaimed task the dispatcher would spawn for?
@@ -220,8 +220,8 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         else:
             health_state["bad_ticks"] = 0
         # Warn once per HEALTH_WINDOW bad ticks, at most every 5 minutes.
+        now = int(time.time())
         if health_state["bad_ticks"] >= HEALTH_WINDOW:
-            now = int(time.time())
             if now - health_state["last_warn_at"] >= 300:
                 held = kbd.describe_suppression([res])
                 held = f" Last tick held back: {held}." if held else ""
@@ -234,6 +234,13 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
                     file=sys.stderr, flush=True,
                 )
                 health_state["last_warn_at"] = now
+        # A dead-letter card is invisible to the zero-spawn counter above: with
+        # the rest of the fleet busy it never reaches HEALTH_WINDOW, and one board
+        # event per card is not a signal anyone reads. Alarm on its own clock.
+        dead = kbd.describe_dead_letters([res])
+        if dead and now - health_state["last_dead_letter_at"] >= 300:
+            print(f"[{_fmt_ts(now)}] WARN {dead}", file=sys.stderr, flush=True)
+            health_state["last_dead_letter_at"] = now
         if not verbose:
             return
         did_work = (

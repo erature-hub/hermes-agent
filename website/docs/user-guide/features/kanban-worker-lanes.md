@@ -26,7 +26,7 @@ To be a kanban worker lane, an integration must provide three things:
 
 ### 1. An assignee string
 
-The dispatcher matches `task.assignee` against either a Hermes profile name (the default lane shape) or a registered non-spawnable identifier (the plugin lane shape — see [Adding an external CLI worker lane](#adding-an-external-cli-worker-lane) below). Tasks whose assignee doesn't resolve are left on `ready` with a `skipped_nonspawnable` event so a board operator can fix them; they are not silently dropped or executed by an arbitrary fallback.
+The dispatcher matches `task.assignee` against either a Hermes profile name (the default lane shape) or a registered non-spawnable identifier (the plugin lane shape — see [Adding an external CLI worker lane](#adding-an-external-cli-worker-lane) below). A task whose assignee resolves to no profile on the host that runs it is a dead letter: the dispatcher reattaches it to the profile that name *presents* (`era` is a display name, so it means `default`), else to `kanban.default_assignee`, writes an `assigned` event naming the old value, dispatches it under the new owner, and raises one `dead-letter` warning per tick episode instead of a per-card event nobody reads. A name that resolves to a profile this home may not claim — `kanban.dispatch_profiles` on a shared board — is never rewritten: it stays on `ready` with a `skipped_nonspawnable` event so its own home can take it. Cards are never silently dropped or executed by an arbitrary fallback.
 
 ### 2. A spawn mechanism
 
