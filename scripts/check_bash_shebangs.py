@@ -7,17 +7,27 @@ Scan tracked text, including extensionless scripts and embedded shell payloads.
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import re
-import subprocess
+import sys
+
+# Shared host-git resolution (see `_host_git`): a bare `"git"` can resolve to the
+# MSIX git.exe under %ProgramFiles%\WindowsApps, which a non-packaged Python may
+# not execute (PermissionError [WinError 5]).
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import _host_git
 
 
 FIXED_BASH = re.compile(rb"#![ \t]*/(?:usr/)?bin/bash\b")
 
 
 def check(root: Path) -> list[str]:
-    tracked = subprocess.run(
-        ["git", "ls-files", "-z"], cwd=root, check=True, capture_output=True,
+    tracked = _host_git.run_git(
+        ["ls-files", "-z"], cwd=root, check=True,
     ).stdout
     findings = []
     for name in tracked.split(b"\0"):
@@ -40,7 +50,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args()
-    findings = check(args.root)
+    try:
+        findings = check(args.root)
+    except _host_git.GitUnavailable as exc:
+        # "0 violation(s)" would be a FALSE clean; an unreadable index is exit 2.
+        print(f"Bash shebang check: COULD NOT RUN — git could not be spawned ({exc})",
+              file=sys.stderr)
+        return 2
     for finding in findings:
         print(finding)
     print(f"Bash shebang check: {len(findings)} violation(s)")

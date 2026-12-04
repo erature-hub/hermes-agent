@@ -30,6 +30,14 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+# Shared host-git resolution (see `_host_git`): a bare `"git"` can resolve to the
+# MSIX git.exe under %ProgramFiles%\WindowsApps, which a non-packaged Python may
+# not execute (PermissionError [WinError 5]).
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import _host_git
+
 from scripts.releases.authors import resolve_author
 
 # ---------------------------------------------------------------------------
@@ -99,10 +107,14 @@ def is_ignored(handle: str, email: str = "") -> bool:
 # ---------------------------------------------------------------------------
 
 def git(*args, cwd=None):
-    """Run a git command and return stdout."""
-    result = subprocess.run(
-        ["git"] + list(args),
-        capture_output=True,
+    """Run the host git and return stdout.
+
+    Raises `_host_git.GitUnavailable` when git could not be STARTED — returning
+    "" there would read as "no commits in range", i.e. a clean audit of nothing.
+    A NON-ZERO exit keeps the historical contract: warn and return "".
+    """
+    result = _host_git.run_git(
+        list(args),
         text=True, encoding='utf-8', errors='replace',
         cwd=cwd or str(REPO_ROOT),
         check=False,
@@ -340,7 +352,21 @@ def check_release_file(release_file, all_contributors):
 # Main
 # ---------------------------------------------------------------------------
 
-def main():
+def main() -> None:
+    """CLI entry point.
+
+    Exit 2 = git could not be spawned, so the audit was NOT performed. 0/1 keep
+    their meaning (clean / --strict found new unmapped emails).
+    """
+    try:
+        _audit()
+    except _host_git.GitUnavailable as exc:
+        print(f"ERROR: contributor audit COULD NOT RUN — git could not be spawned ({exc})",
+              file=sys.stderr)
+        sys.exit(2)
+
+
+def _audit() -> None:
     parser = argparse.ArgumentParser(
         description="Audit contributors across git history, co-author trailers, and salvaged PRs.",
     )

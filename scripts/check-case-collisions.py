@@ -42,10 +42,18 @@ from __future__ import annotations
 
 import argparse
 import os
-import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
+
+# Shared host-git resolution (see `_host_git`): bare `"git"` can resolve to the
+# MSIX git.exe under %ProgramFiles%\WindowsApps, which a non-packaged Python may
+# not execute (PermissionError [WinError 5]). Imported, never re-implemented.
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import _host_git
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -66,7 +74,13 @@ def main() -> int:
         print(f"::error::cannot enter {args.root}: {exc}")
         return 2
 
-    proc = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=False)
+    try:
+        proc = _host_git.run_git(["ls-files", "-z"])
+    except _host_git.GitUnavailable as exc:
+        # Exit 2 is "not in a git repository / git failed". A git that never
+        # started must land here, not on the empty-index "no collisions" path.
+        print(f"::error::git could not be spawned in {args.root}: {exc}")
+        return 2
     if proc.returncode != 0:
         msg = proc.stderr.decode("utf-8", errors="replace").strip()
         print(f"::error::git ls-files failed in {args.root}: {msg}")
