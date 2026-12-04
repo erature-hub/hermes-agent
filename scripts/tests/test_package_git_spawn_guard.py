@@ -513,3 +513,103 @@ def runpy_main(module):
     import runpy
 
     return runpy.run_path(str(Path(module.__file__)), run_name="__main__")
+
+
+# ---------------------------------------------------------------------------
+# code_health/ — a package whose gitio.git() is the single spawn seam
+# ---------------------------------------------------------------------------
+
+
+def test_code_health_git_raises_git_unavailable(denied, host_git, capsys, tmp_path):
+    mod = _module("scripts.code_health.gitio")
+
+    with pytest.raises(_host_git.GitUnavailable) as excinfo:
+        mod.git(tmp_path, "rev-parse", "HEAD")
+
+    assert isinstance(excinfo.value, RuntimeError), "cli.main turns RuntimeError into exit 2"
+    assert not isinstance(excinfo.value, PermissionError)
+    _assert_spawned_host_git(denied, host_git)
+    _assert_one_warning(capsys.readouterr())
+
+
+def test_code_health_read_file_never_reads_as_absent(denied, host_git, tmp_path):
+    """A denied `git show` must not answer "no file at that rev"."""
+    mod = _module("scripts.code_health.gitio")
+
+    with pytest.raises(_host_git.GitUnavailable) as excinfo:
+        mod.read_file(tmp_path, "a" * 40, "agent/prompt_builder.py")
+
+    assert isinstance(excinfo.value, RuntimeError)
+    assert not isinstance(excinfo.value, PermissionError)
+    _assert_spawned_host_git(denied, host_git)
+
+
+def test_code_health_read_file_still_answers_none_when_git_says_no(monkeypatch, tmp_path):
+    """The other half of the distinction: a real "not in that tree" stays None."""
+    mod = _module("scripts.code_health.gitio")
+    seen: list[list[str]] = []
+
+    def missing(argv, **kwargs):
+        seen.append(list(argv))
+        return subprocess.CompletedProcess(argv, 128, b"", b"fatal: path does not exist")
+
+    monkeypatch.setattr(subprocess, "run", missing)
+
+    assert mod.read_file(tmp_path, "a" * 40, "gone.py") is None
+    assert seen, "the helper never reached a spawn"
+
+
+# ---------------------------------------------------------------------------
+# scripts/ top level — outside the ci/bundles/releases three-pack
+# ---------------------------------------------------------------------------
+
+
+def test_scan_plugin_payloads_never_widens_the_scan(denied, host_git, capsys, tmp_path):
+    """A denied `ls-files` must not swap the population the verdict is computed from.
+
+    Pre-fix this fell through to ``sorted(plugin_dir.rglob("*"))`` and reported a
+    CLEAN verdict for a directory it never measured — the plugin bytecode gate
+    then blesses a set of files nobody read.
+    """
+    mod = _module("scripts.scan_plugin_payloads")
+
+    with pytest.raises(mod.ScanUnavailable) as excinfo:
+        mod._shipped_files(tmp_path)
+
+    assert isinstance(excinfo.value, RuntimeError)
+    assert not isinstance(excinfo.value, PermissionError)
+
+    assert mod.main(["scan_plugin_payloads.py", str(tmp_path)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "", "no findings on stdout: there was no scan to report"
+    assert "cannot list the tracked files" in captured.err
+    _assert_spawned_host_git(denied, host_git)
+    _assert_one_warning(captured)
+
+
+def test_scan_plugin_payloads_still_scans_an_untracked_directory(monkeypatch, tmp_path):
+    """`git said no such repo` keeps the documented every-file fallback."""
+    mod = _module("scripts.scan_plugin_payloads")
+    (tmp_path / "thing.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 128, b"", b"fatal: not a git repository"))
+
+    assert mod._shipped_files(tmp_path) == [tmp_path / "thing.py"]
+
+
+def test_check_detached_spawns_reports_unknown_inventory(denied, host_git, capsys, tmp_path):
+    """An unreadable inventory is exit 2, never "no detached spawns"."""
+    mod = _module("scripts.check_detached_spawns")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        mod._tracked_files(tmp_path)
+
+    assert "cannot list the tracked files" in str(excinfo.value)
+    assert not isinstance(excinfo.value, PermissionError)
+    assert mod.main([]) == 2
+    captured = capsys.readouterr()
+    assert "cannot list the tracked files" in captured.err
+    _assert_spawned_host_git(denied, host_git)
+    _assert_one_warning(captured)
