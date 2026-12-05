@@ -6,6 +6,7 @@ and model work are stand-ins; registration, gating, batching and PTB are real.
 
 import asyncio
 import json
+import logging
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -27,7 +28,11 @@ from gateway.session_context import get_session_env
 from tests.waiting import async_wait_until
 from plugins.platforms.telegram import adapter as tg_adapter
 from plugins.platforms.telegram.adapter import TelegramAdapter
-from plugins.platforms.telegram.update_admission import DEFAULT_MAX_CONCURRENT_UPDATES, PerChatUpdateProcessor
+from plugins.platforms.telegram.update_admission import (
+    DEFAULT_MAX_CONCURRENT_UPDATES,
+    PerChatUpdateProcessor,
+    build_update_processor,
+)
 
 
 class NoNetwork(BaseRequest):
@@ -1144,3 +1149,51 @@ async def test_root_message_after_threaded_follow_up_stays_root_while_creation_w
         assert await flushed(3)
         assert delivered[-1].text == "back at the root"
         assert delivered[-1].source.thread_id is None
+
+def test_build_update_processor_tolerates_the_legacy_two_arg_shape(caplog):
+    """A stale plugin overlay imports this module absolutely, so its literal snapshot binds the
+    CORE copy of ``build_update_processor``. When the core signature changed to take the adapter,
+    that stale call site raised ``TypeError: takes 1 positional argument but 2 were given`` at
+    connect time and hard-failed the whole Telegram transport. The legacy shape must therefore
+    keep building a processor, loudly, instead of taking the transport down."""
+    def admit_topic_follow(_message):
+        return None
+
+    adapter = SimpleNamespace(name="telegram", config=SimpleNamespace(extra={}),
+                             _admit_topic_follow=admit_topic_follow)
+
+    with caplog.at_level(logging.WARNING, logger="plugins.platforms.telegram.update_admission"):
+        current = build_update_processor(adapter)
+        with_limit = build_update_processor(
+            SimpleNamespace(name="telegram", config=SimpleNamespace(extra={"max_concurrent_updates": 8}),
+                            _admit_topic_follow=admit_topic_follow))
+    assert isinstance(current, PerChatUpdateProcessor)  # the current shape is unchanged
+    assert current.max_concurrent_updates == DEFAULT_MAX_CONCURRENT_UPDATES
+    assert current._adopt is admit_topic_follow
+    assert with_limit.max_concurrent_updates == 8
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+    # The legacy shape: (extra_dict, adapter_name). No adapter object exists, so no adoption hook.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="plugins.platforms.telegram.update_admission"):
+        legacy = build_update_processor({"max_concurrent_updates": 4}, "telegram")
+    assert isinstance(legacy, PerChatUpdateProcessor)
+    assert legacy.max_concurrent_updates == 4
+    assert legacy._adopt is None
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1 and "legacy 2-arg shape" in warnings[0]
+
+    # A legacy caller's bad value still warns and falls back rather than raising.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="plugins.platforms.telegram.update_admission"):
+        legacy_bad = build_update_processor({"max_concurrent_updates": "lots"}, "telegram")
+    assert legacy_bad.max_concurrent_updates == DEFAULT_MAX_CONCURRENT_UPDATES
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any("legacy 2-arg shape" in message for message in warnings)
+    assert any("Invalid max_concurrent_updates" in message for message in warnings)
+
+    # Tolerance is exactly one extra argument, not a general swallowing of arity errors.
+    with pytest.raises(TypeError):
+        build_update_processor(adapter, "telegram", 3)
+    with pytest.raises(TypeError):
+        build_update_processor({}, "telegram", None)
