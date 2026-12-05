@@ -551,3 +551,199 @@ describe('i18n routing', () => {
     expect(lastNotify().title).not.toMatch(/^notify\./)
   })
 })
+
+/** Status probe for the retry-claiming kinds. The cursor is an in-memory
+ *  high-water mark, so a replayed crash event for a card that has since
+ *  finished is history; announcing it sends the reader after a retry that does
+ *  not exist. The title is a claim about the card, so it is checked against the
+ *  card — never inferred from the event kind alone. */
+describe('a failure event speaks about the card, not about the past', () => {
+  function makeStatusRest(statusByTask: Record<string, string | undefined>) {
+    return vi.fn(async (path: string) => {
+      if (path.startsWith('/board')) {
+        return { latest_event_id: 100 }
+      }
+
+      if (path.startsWith('/tasks/')) {
+        const taskId = decodeURIComponent(path.split('/tasks/')[1].split('?')[0])
+        const status = statusByTask[taskId]
+
+        if (status === undefined) {
+          throw new Error(`task ${taskId} unavailable`)
+        }
+
+        return { task: { id: taskId, status } }
+      }
+
+      throw new Error(`unexpected rest call: ${path}`)
+    })
+  }
+
+  const taskCalls = (rest: { mock: { calls: unknown[][] } }) =>
+    rest.mock.calls.filter(call => String(call[0]).startsWith('/tasks/'))
+
+  it('a crashed card that has since completed is not announced at all', async () => {
+    const rest = makeStatusRest({ t101: 'done' })
+    const m = await loadModule()
+    m.bindCompletionNotify(rest as never)
+
+    const fired = await m.onKanbanEventsFrame('smoke', [ev(101, 'crashed')])
+
+    expect(fired).toBe(false)
+    expect(hostMock.notify).not.toHaveBeenCalled()
+    expect(taskCalls(rest)).toHaveLength(1)
+  })
+
+  it('archived, cancelled and canceled cards are equally silent', async () => {
+    const rest = makeStatusRest({ t101: 'archived', t102: 'cancelled', t103: 'canceled' })
+    const m = await loadModule()
+    m.bindCompletionNotify(rest as never)
+
+    const fired = await m.onKanbanEventsFrame('smoke', [ev(101, 'crashed'), ev(102, 'crashed'), ev(103, 'crashed')])
+
+    expect(fired).toBe(false)
+    expect(hostMock.notify).not.toHaveBeenCalled()
+  })
+
+  it('gave_up and timed_out for a completed card are silent too', async () => {
+    const rest = makeStatusRest({ t101: 'done', t102: 'done' })
+    const m = await loadModule()
+    m.bindCompletionNotify(rest as never)
+
+    const fired = await m.onKanbanEventsFrame('smoke', [ev(101, 'gave_up'), ev(102, 'timed_out')])
+
+    expect(fired).toBe(false)
+    expect(hostMock.notify).not.toHaveBeenCalled()
+  })
+
+  it('a blocked card is announced as dead — never as an automatic retry', async () => {
+    const rest = makeStatusRest({ t101: 'blocked' })
+    const m = await loadModule()
+    m.bindCompletionNotify(rest as never)
+
+    const fired = await m.onKanbanEventsFrame('smoke', [ev(101, 'crashed')])
+
+    expect(fired).toBe(true)
+    expect(lastNotify()).toMatchObject({
+      kind: 'error',
+      title: 'Task hit a problem — dead, needs unblocking',
+      message: 'No retry is queued for a blocked card — unblock it in Kanban to continue.',
+      detail: 't101'
+    })
+  })
+
+  it('a blocked card that timed out names the timeout and the unblock', async () => {
+    const rest = makeStatusRest({ t101: 'blocked' })
+    const m = await loadModule()
+    m.bindCompletionNotify(rest as never)
+
+    await m.onKanbanEventsFrame('smoke', [ev(101, 'timed_out')])
+
+    expect(lastNotify()).toMatchObject({
+      kind: 'warning',
+      title: 'Task took too long — dead, needs unblocking'
+    })
+  })
+
+  it('a blocked card that gave up is dead too — a give-up trip parks the card at blocked', async () => {
+    const rest = makeStatusRest({ t101: 'blocked' })
+    const m = await loadModule()
+    m.bindCompletionNotify(rest as never)
+
+    await m.onKanbanEventsFrame('smoke', [ev(101, 'gave_up', { error: 'spawn failed' })])
+
+    expect(lastNotify()).toMatchObject({
+      kind: 'error',
+      title: 'Task stopped — dead, needs unblocking',
+      message: 'No retry is queued for a blocked card — unblock it in Kanban to continue.'
+    })
+    // The raw worker error still rides in the detail, never in the body.
+    expect(lastNotify().detail).toContain('spawn failed')
+  })
+
+  it('a card the dispatcher will re-claim keeps the plain retry copy', async () => {
+    const rest = makeStatusRest({ t101: 'running', t102: 'ready', t103: 'todo' })
+    const m = await loadModule()
+    m.bindCompletionNotify(rest as never)
+
+    await m.onKanbanEventsFrame('smoke', [ev(101, 'crashed'), ev(102, 'crashed'), ev(103, 'crashed')])
+
+    expect(hostMock.notify).toHaveBeenCalledTimes(3)
+
+    for (const call of hostMock.notify.mock.calls) {
+      expect(call[0].title).toBe('Task hit a problem — Hermes will retry it automatically')
+    }
+  })
+
+  it('probes each task once per frame, even across several events', async () => {
+    const rest = makeStatusRest({ t101: 'blocked' })
+    const m = await loadModule()
+    m.bindCompletionNotify(rest as never)
+
+    await m.onKanbanEventsFrame('smoke', [
+      ev(101, 'crashed', null, 't101'),
+      ev(102, 'timed_out', null, 't101'),
+      ev(103, 'gave_up', null, 't101')
+    ])
+
+    expect(hostMock.notify).toHaveBeenCalledTimes(3)
+    expect(taskCalls(rest)).toHaveLength(1)
+  })
+
+  it('an unreadable status keeps the default copy — a real failure is not silenced', async () => {
+    const rest = vi.fn(async (path: string) => {
+      if (path.startsWith('/board')) {
+        return { latest_event_id: 100 }
+      }
+
+      throw new Error('network down')
+    })
+
+    const m = await loadModule()
+    m.bindCompletionNotify(rest as never)
+
+    const fired = await m.onKanbanEventsFrame('smoke', [ev(101, 'crashed')])
+
+    expect(fired).toBe(true)
+    expect(lastNotify()).toMatchObject({
+      kind: 'error',
+      title: 'Task hit a problem — Hermes will retry it automatically',
+      message: 't101'
+    })
+  })
+
+  it('kinds that make no retry claim cost no extra request', async () => {
+    const rest = makeStatusRest({ t101: 'blocked' })
+    const m = await loadModule()
+    m.bindCompletionNotify(rest as never)
+
+    await m.onKanbanEventsFrame('smoke', [
+      ev(101, 'completed', { summary: 'Done' }),
+      ev(102, 'blocked', { reason: 'needs a key' }),
+      ev(103, 'block_loop_detected', { reason: 'same cause 3x' })
+    ])
+
+    expect(hostMock.notify).toHaveBeenCalledTimes(3)
+    expect(taskCalls(rest)).toHaveLength(0)
+  })
+
+  it('a suppressed event neither blocks the rest of the frame nor replays later', async () => {
+    const rest = makeStatusRest({ t101: 'done' })
+    const m = await loadModule()
+    m.bindCompletionNotify(rest as never)
+
+    const fired = await m.onKanbanEventsFrame('smoke', [ev(101, 'crashed'), ev(102, 'crashed', null, 't102')])
+
+    // 102's status is unknown → unknown keeps the default copy, so it fires:
+    // the suppression must not swallow the whole frame.
+    expect(fired).toBe(true)
+    expect(hostMock.notify).toHaveBeenCalledTimes(1)
+    expect(lastNotify().detail).toBe('t102')
+
+    // The suppressed event still advanced the cursor: a replay stays silent.
+    const replay = await m.onKanbanEventsFrame('smoke', [ev(101, 'crashed')])
+
+    expect(replay).toBe(false)
+    expect(hostMock.notify).toHaveBeenCalledTimes(1)
+  })
+})
