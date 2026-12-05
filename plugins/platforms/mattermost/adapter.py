@@ -885,6 +885,7 @@ class MattermostAdapter(BasePlatformAdapter):
                 logger.debug("Mattermost: ignoring un-mentioned webhook/bot post %s", post_id)
                 return
         channel_id, is_dm = post.get("channel_id", ""), data.get("channel_type", "O") == "D"
+        chat_type = _CHANNEL_TYPE_MAP.get(data.get("channel_type", "O"), "channel")
         raw_message_text = post.get("message", "")
         message_text = raw_message_text
         if not is_dm:  # DMs need no gating; channels are mention-gated.
@@ -900,7 +901,18 @@ class MattermostAdapter(BasePlatformAdapter):
             self._root_id_cache[post_id] = post.get("root_id") or post_id
         if message_text[:1].isspace() and message_text.lstrip().startswith("/"):
             message_text = message_text.lstrip()
-        media_urls, media_types = await self._download_attachments(post.get("file_ids") or [])
+        # A bot account's post carries props.from_bot (a string "true" on the wire); a peer bot named
+        # in MATTERMOST_BOT_USERS carries no wire flag.
+        is_bot = (str(post_props.get("from_bot", "")).lower() == "true"
+                  or self._is_configured_bot_user(sender_id))
+        # The fetch spends the bot's token and disk on a file the sender chose, so only the gateway's
+        # explicit True permits it. The post still dispatches: the runner applies denial/pairing.
+        file_ids = post.get("file_ids") or []
+        if file_ids and self._is_sender_authorized(
+                sender_id, chat_type, channel_id, is_bot=is_bot, thread_id=thread_id) is True:
+            media_urls, media_types = await self._download_attachments(file_ids)
+        else:
+            media_urls, media_types = [], []
         if message_text.startswith("/"):
             msg_type = MessageType.COMMAND
         elif media_types:
@@ -922,12 +934,9 @@ class MattermostAdapter(BasePlatformAdapter):
                 post_create_at=int(post.get("create_at") or 0), raw_text=raw_message_text,
                 cleaned_text=message_text, is_dm=is_dm)
         source = self.build_source(
-            chat_id=channel_id, chat_type=_CHANNEL_TYPE_MAP.get(data.get("channel_type", "O"), "channel"),
+            chat_id=channel_id, chat_type=chat_type,
             user_id=sender_id, user_name=data.get("sender_name", "").lstrip("@") or sender_id,
-            thread_id=thread_id, message_id=post_id,
-            # A bot account's post carries props.from_bot (a string "true" on the wire).
-            is_bot=str(post_props.get("from_bot", "")).lower() == "true"
-            or self._is_configured_bot_user(sender_id))
+            thread_id=thread_id, message_id=post_id, is_bot=is_bot)
         from gateway.platforms.base import resolve_channel_prompt
         await self.handle_message(MessageEvent(
             text=message_text, message_type=msg_type, source=source, raw_message=post, message_id=post_id,
