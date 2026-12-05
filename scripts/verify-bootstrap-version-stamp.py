@@ -36,41 +36,17 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
-import shutil
-import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-
-
-def _git_exe() -> str:
-    """Resolve git to an executable CreateProcess can start.
-
-    On sandboxed hosts PATH can resolve ``git`` to a store-app payload copy
-    (e.g. under ``C:\\Program Files\\WindowsApps\\...``) that fails to exec
-    outside its package context; prefer a conventional install there.
-    """
-    candidates: list[str] = []
-    hit = shutil.which("git")
-    if hit:
-        candidates.append(hit)
-    if sys.platform == "win32":
-        base = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git"
-        for rel in (("cmd", "git.exe"), ("bin", "git.exe")):
-            p = base.joinpath(*rel)
-            if p.exists():
-                candidates.append(str(p))
-    for cand in candidates:
-        if "windowsapps" not in cand.lower():
-            return cand
-    return candidates[0] if candidates else "git"
-
-
-_GIT = _git_exe()
 
 
 def _fail(errors: list[str], message: str) -> None:
@@ -78,12 +54,17 @@ def _fail(errors: list[str], message: str) -> None:
 
 
 def _git(repo: Path, *args: str) -> str | None:
+    """One git read in ``repo``, or ``None`` when git could not run or said no.
+
+    ``_host_git.run_git`` resolves a git this interpreter can spawn (a bare
+    ``"git"`` dies with WinError 5 under an MSIX PATH) and reports "could not
+    spawn" as :class:`_host_git.GitUnavailable`. Both outcomes are the same
+    fact here — the stamp cannot be cross-checked — so the caller reports it
+    instead of comparing against an empty answer.
+    """
     try:
-        result = subprocess.run(
-            [_GIT, *args], cwd=str(repo), capture_output=True, text=True, timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+        result = _host_git.run_git(args, cwd=str(repo), text=True, timeout=15, check=False)
+    except _host_git.GitUnavailable:
         return None
     value = (result.stdout or "").strip()
     return value if result.returncode == 0 and value else None
