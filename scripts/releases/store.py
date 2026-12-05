@@ -114,8 +114,13 @@ class StoreError(RuntimeError):
     """A Store CLI or API call failed. The calling run stays red."""
 
 
+# A Store CLI call answers in seconds (``submission get`` reads one document, ``publish``
+# returns a commit id); one that never answers must fail the release run, not hold it.
+_CLI_TIMEOUT = 600
+
+
 def _cli_run(argv: list[str]) -> str:
-    """Run one child; a non-zero exit or an unspawnable git raises ``StoreError``.
+    """Run one child; a non-zero exit, a timeout or an unspawnable git raises ``StoreError``.
 
     A git that never ran must not read as "no abandon marker": this helper's
     caller authorises deleting a Store submission from its answer.
@@ -123,12 +128,15 @@ def _cli_run(argv: list[str]) -> str:
     if argv and argv[0] == GIT:
         try:
             result = _host_git.run_git(argv[1:], text=True, encoding="utf-8",
-                                       errors="replace", check=False)
+                                       errors="replace", check=False, timeout=_CLI_TIMEOUT)
         except _host_git.GitUnavailable as exc:
             raise StoreError(f"{' '.join(argv)} could not be spawned: {exc}") from exc
     else:
-        result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", check=False)
+        try:
+            result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                                    errors="replace", check=False, timeout=_CLI_TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            raise StoreError(f"{' '.join(argv)} timed out after {_CLI_TIMEOUT}s") from exc
     if result.returncode != 0:
         raise StoreError(f"{' '.join(argv)} failed: {result.stderr.strip()}")
     return result.stdout
