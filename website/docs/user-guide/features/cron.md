@@ -948,6 +948,30 @@ cron:
 
 Set `cleanup_timeout_seconds: 0` only to restore the legacy unbounded cleanup behavior.
 
+## Per-job wall-clock cap
+
+The inactivity budget (`HERMES_CRON_TIMEOUT`) only fires when the agent goes *silent*: a job that keeps
+calling tools forever never trips it. A job can declare its own hard ceiling instead, in seconds:
+
+```json
+{ "id": "575caf8a2f75", "name": "aisuite-pr-triage", "max_runtime_seconds": 900 }
+```
+
+`max_runtime_seconds` is a per-job field in the job record (`~/.hermes/cron/jobs.json` under the job's
+own profile). Set it to a positive integer; unset, `0`, negative, or non-numeric values mean "no cap".
+When the budget is spent the run is hard-interrupted like the inactivity watchdog does, and the fire is
+recorded as **failed** — `last_status="error"`, the failure streak increments, `last_error` names the cap
+and the last activity, the session's `end_reason` is `cron_runtime_cap_exceeded`, and the operator gets a
+failure notice instead of a report. Nothing from the stopped run is delivered as the job's answer.
+
+The cap bounds the agent turn. `no_agent` job scripts keep their own bound (`script_timeout_seconds`,
+above).
+
+A run stopped by a **tool guardrail** (the anti-stall guards halting a turn, e.g. `identical_cycle_halt`)
+books the same way, with `end_reason` `cron_guardrail_halt`: the interactive "send `continue`" prompt a
+guardrail produces is a question for a human, so an unattended cron fire never delivers it as a green
+report — it fails with the guardrail code and tool name in `last_error`.
+
 ## Media send timeout
 
 When a cron delivery includes media attachments (a generated PDF, TTS audio, an exported report) sent through a live gateway adapter, each attachment upload is bounded by a timeout — 300 seconds by default. Large files on slow uplinks can need more:
