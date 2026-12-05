@@ -1539,3 +1539,107 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
+
+
+# ---------------------------------------------------------------------------
+# kanban_create reports the board the card actually landed on
+#
+# A dispatched worker's board= loses to the board pin BY DESIGN (isolation),
+# so the create response — not the landing — is where the truth has to appear.
+# These read the card back out of the FILE, never out of the writer's handle.
+# ---------------------------------------------------------------------------
+
+def _rows_for(db_path, task_id) -> int:
+    """Count the row in a board FILE: the second handle, not the writer's connection."""
+    import sqlite3
+    from pathlib import Path
+
+    if not Path(db_path).exists():
+        return 0
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE id = ?", (task_id,)).fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_create_reports_the_pinned_board_and_flags_the_override(monkeypatch, worker_env, tmp_path):
+    """Pinned worker + explicit board= must not read as an unqualified success.
+
+    The card is created on the PINNED board (the fence keeps winning) and the
+    response says so: the board that answered, a read-back confirmation, and a
+    ``board_override`` naming the request it overrode. Silence here is how a
+    follow-up "filed on the board of record" was lost on a scratch board.
+    """
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    kb.create_board("target", name="Target")
+    target_db = kb.board_dir("target") / "kanban.db"
+    pinned_db = tmp_path / "pin" / "kanban.db"  # a pin outside the board tree
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned_db))
+    assert kb.kanban_db_path() == pinned_db  # the pin is in force ...
+    assert kb.kanban_db_path(board="target") == pinned_db  # ... and it beats board=
+
+    out = json.loads(kt._handle_create(
+        {"board": "target", "title": "fenced", "assignee": "peer"}))
+
+    assert out["ok"] is True, out
+    assert out["db_path"] == str(pinned_db)  # the file that actually answered
+    assert out["board"] is None  # a pin outside the board tree has no slug
+    assert out["landed_verified"] is True  # re-read through a second handle
+    assert out["board_override"]["requested"] == "target"
+    assert out["board_override"]["landed"] == str(pinned_db)
+    assert "HERMES_KANBAN_DB" in out["board_override"]["reason"]
+    # the card is NOT on the requested board, and IS on the one reported
+    assert _rows_for(target_db, out["task_id"]) == 0
+    assert _rows_for(pinned_db, out["task_id"]) == 1
+
+
+def test_create_onto_an_explicit_board_reports_no_override(monkeypatch, worker_env):
+    """Outside the pin an explicit board= wins (CLI / un-pinned tool caller) — the
+    receipt must then name that board and must NOT cry override."""
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    kb.create_board("target", name="Target")
+    target_db = kb.board_dir("target") / "kanban.db"
+
+    out = json.loads(kt._handle_create(
+        {"board": "target", "title": "direct", "assignee": "peer"}))
+
+    assert out["ok"] is True, out
+    assert out["board"] == "target"
+    assert out["db_path"] == str(target_db)
+    assert out["landed_verified"] is True
+    assert "board_override" not in out
+    assert _rows_for(target_db, out["task_id"]) == 1
+
+
+def test_landing_report_names_the_default_board_by_its_slug(worker_env):
+    """The slug comes from the DB file that answered: ``default`` is named, a pin
+    outside the board tree is not guessed at, and a silent no-intent call is quiet."""
+    from hermes_cli import kanban_board_landing as kbl
+    from hermes_cli import kanban_db as kb
+
+    report = kbl.describe_landing(None)
+
+    assert report["board"] == "default"
+    assert report["db_path"] == str(kb.kanban_home() / "kanban.db")
+    assert "board_override" not in report
+    assert kbl.board_slug_for(kb.board_dir("other") / "kanban.db") == "other"
+    assert kbl.board_slug_for(kb.kanban_home() / "elsewhere" / "kanban.db") is None
+
+
+def test_board_description_states_the_worker_pin_and_the_bridge_route():
+    """A caller must learn that board= is IGNORED inside a worker BEFORE it loses a
+    card to it — and where the sanctioned cross-board writer is."""
+    from tools import kanban_tools_schemas as kts
+
+    desc = kts.KANBAN_CREATE_SCHEMA["parameters"]["properties"]["board"]["description"]
+
+    assert "IGNORED" in desc, desc
+    assert "worker" in desc, desc
+    assert "bridge" in desc.lower(), desc

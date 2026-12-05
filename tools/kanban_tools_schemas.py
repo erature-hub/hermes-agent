@@ -21,7 +21,14 @@ _DESC_BOARD = (
     "HERMES_KANBAN_BOARD env → the 'current' symlink under the kanban "
     "home → 'default'. Pass an explicit slug only when the caller (e.g. "
     "a Telegram routing layer) needs to override the env-pinned active "
-    "board for this one call."
+    "board for this one call. A dispatched worker or delegated child is "
+    "PINNED to the board it was dispatched on: the env pin wins and its "
+    "board= argument is IGNORED by design (board isolation). kanban_create "
+    "therefore reports the board the card actually landed on ('board', "
+    "'db_path', and a read-back 'landed_verified'), and adds "
+    "'board_override' when an explicit board= was overridden. To write "
+    "another board from inside a worker, use the Kanban Bridge — its "
+    "op_create runs outside the fence."
 )
 
 
