@@ -20,8 +20,10 @@ interface OsDoor {
   notify: (input: { title: string; body?: string; silent?: boolean }) => void
 }
 interface Mod {
+  KANBAN_TOAST_DURATION_MS: number
   bindCompletionNotify(r: Rest, t?: Translate, os?: OsDoor): void
-  onKanbanEventsFrame(slug: string, events?: CompletionEvent[]): Promise<boolean>
+  unbindCompletionNotify(): void
+  onKanbanEventsFrame(slug: string, events?: CompletionEvent[], scope?: string): Promise<boolean>
 }
 
 const { hostMock } = vi.hoisted(() => ({
@@ -36,6 +38,8 @@ vi.mock('@hermes/plugin-sdk', () => ({
 }))
 
 type NotifyInput = {
+  id?: string
+  durationMs?: number
   message: string
   title?: string
   kind?: string
@@ -549,5 +553,99 @@ describe('i18n routing', () => {
 
     expect(lastNotify().title).toBeTruthy()
     expect(lastNotify().title).not.toMatch(/^notify\./)
+  })
+})
+
+describe('toast lifecycle, coalescing, and kanban route suppression', () => {
+  it('assigns a per-task deterministic id and finite auto-dismiss TTL', async () => {
+    const m = await loadModule()
+    m.bindCompletionNotify(makeRest(() => 100) as never)
+
+    await m.onKanbanEventsFrame('smoke', [ev(101, 'gave_up', { error: 'boom' }, 't_abc')])
+
+    expect(lastNotify()).toMatchObject({
+      id: 'kanban:smoke:t_abc',
+      durationMs: m.KANBAN_TOAST_DURATION_MS,
+      kind: 'error'
+    })
+  })
+
+  it('deduplicates repeated terminal events for the same task inside one frame', async () => {
+    const m = await loadModule()
+    m.bindCompletionNotify(makeRest(() => 100) as never)
+
+    await m.onKanbanEventsFrame('smoke', [
+      ev(101, 'timed_out', null, 't_same'),
+      ev(102, 'gave_up', { error: 'final failure' }, 't_same')
+    ])
+
+    expect(hostMock.notify).toHaveBeenCalledTimes(1)
+    expect(lastNotify()).toMatchObject({
+      id: 'kanban:smoke:t_same',
+      kind: 'error',
+      detail: 't_same · final failure'
+    })
+  })
+
+  it('coalesces burst frames (> 3 distinct terminal tasks) into one summary toast and OS notification', async () => {
+    const osNotify = vi.fn()
+    const m = await loadModule()
+    m.bindCompletionNotify(makeRest(() => 100) as never, undefined, { notify: osNotify })
+
+    const fired = await m.onKanbanEventsFrame('smoke', [
+      ev(101, 'gave_up', { error: 'e1' }, 't1'),
+      ev(102, 'gave_up', { error: 'e2' }, 't2'),
+      ev(103, 'blocked', { reason: 'r3' }, 't3'),
+      ev(104, 'gave_up', { error: 'e4' }, 't4'),
+      ev(105, 'completed', { summary: 'done' }, 't5'),
+      ev(106, 'gave_up', { error: 'e6' }, 't6')
+    ])
+
+    expect(fired).toBe(true)
+    expect(hostMock.notify).toHaveBeenCalledTimes(1)
+    expect(osNotify).toHaveBeenCalledTimes(1)
+    expect(lastNotify()).toMatchObject({
+      id: 'kanban-batch:smoke',
+      kind: 'error',
+      durationMs: m.KANBAN_TOAST_DURATION_MS
+    })
+    expect(lastNotify().message).toContain('4')
+    expect(lastNotify().detail).toContain('t1, t2, t3, t4, t5 (+1 more)')
+  })
+
+  it('suppresses in-app toasts while already viewing /kanban, while keeping OS notifications active', async () => {
+    const prevHash = window.location.hash
+    const osNotify = vi.fn()
+
+    try {
+      window.location.hash = '#/kanban'
+      const m = await loadModule()
+      m.bindCompletionNotify(makeRest(() => 100) as never, undefined, { notify: osNotify })
+
+      const fired = await m.onKanbanEventsFrame('smoke', [ev(101, 'gave_up', { error: 'boom' }, 't_visible')])
+
+      expect(fired).toBe(false)
+      expect(hostMock.notify).not.toHaveBeenCalled()
+      expect(osNotify).toHaveBeenCalledTimes(1)
+    } finally {
+      window.location.hash = prevHash
+    }
+  })
+
+  it('isolates cursors by connection scope and clears state on unbindCompletionNotify', async () => {
+    const m = await loadModule()
+    m.bindCompletionNotify(makeRest(() => 100) as never)
+
+    await m.onKanbanEventsFrame('smoke', [ev(105, 'completed', null, 't_local')], 'local')
+    expect(hostMock.notify).toHaveBeenCalledTimes(1)
+
+    // Same board slug on a different connection has its own cursor.
+    await m.onKanbanEventsFrame('smoke', [ev(101, 'completed', null, 't_remote')], 'remote-1')
+    expect(hostMock.notify).toHaveBeenCalledTimes(2)
+
+    m.unbindCompletionNotify()
+    const afterUnbind = await m.onKanbanEventsFrame('smoke', [ev(106, 'completed')], 'local')
+    expect(afterUnbind).toBe(false)
+    expect(hostMock.notify).toHaveBeenCalledTimes(2)
   })
 })

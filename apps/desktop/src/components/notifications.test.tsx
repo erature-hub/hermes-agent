@@ -35,4 +35,14 @@ describe('toast titles', () => {
       await waitFor(() => expect(screen.queryByText('Notice 6')).toBeNull())
     }
   )
+
+  it('bounds expanded CardStack rendering to avoid mounting unbounded cards', () => {
+    for (let index = 0; index < 20; index++) {
+      notify({ id: `burst-${index}`, message: `Burst ${index}`, placement: 'default', durationMs: 0 })
+    }
+
+    render(<NotificationStack />)
+    fireEvent.click(screen.getByRole('button', { name: /Show.*19/ }))
+    expect(screen.getAllByRole('status')).toHaveLength(12)
+  })
 })

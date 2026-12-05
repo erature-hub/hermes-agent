@@ -42,6 +42,21 @@ export interface CompletionEvent {
 
 type ToastKind = 'error' | 'success' | 'warning'
 
+/** Auto-dismiss TTL for kanban terminal-event toasts. Unlike fatal app errors
+ *  (disk full, broken auth), task outcomes are already persisted on the board
+ *  and must not pile up permanently in the global toast stack. */
+export const KANBAN_TOAST_DURATION_MS = 10_000
+
+/** Frames with more than this many distinct terminal events collapse into a
+ *  single board-level summary toast instead of flooding the stack. */
+export const KANBAN_BURST_COALESCE_THRESHOLD = 3
+
+const TOAST_SEVERITY: Record<ToastKind, number> = {
+  success: 1,
+  warning: 2,
+  error: 3
+}
+
 /** Terminal kinds → toast severity + i18n title key. Mirrors the gateway
  *  watcher's ping set (gateway/kanban_watchers.py) minus the intentionally
  *  silent kinds (status/archived/unblocked, which only advance the cursor). */
@@ -60,6 +75,24 @@ const baselinePending = new Set<string>()
 let rest: Rest | null = null
 let translate: PluginTranslate | null = null
 let osDoor: PluginOs | null = null
+
+function boardCursorKey(scope: string, slug: string): string {
+  return scope ? `${scope}\0${slug}` : slug
+}
+
+/** True when the desktop router is currently showing the `/kanban` board.
+ *  When already on the board, cards update live via React Query invalidation,
+ *  so popping top-center "Open Kanban" toasts over the board is pure noise. */
+function isViewingKanban(): boolean {
+  if (typeof window === 'undefined') {
+    return false
+  }
+
+  const hash = window.location?.hash ?? ''
+  const route = hash.startsWith('#') ? hash.slice(1) : (window.location?.pathname ?? '')
+
+  return /^\/kanban(?:[/?#]|$)/.test(route)
+}
 
 /** Resolve a dot-path against the plugin's own English bundle — the same
  *  last-rung fallback the plugin i18n registry applies, usable before (or
@@ -91,23 +124,35 @@ export function bindCompletionNotify(r: Rest, pluginTranslate?: PluginTranslate,
   osDoor = os ?? null
 }
 
-async function ensureBaseline(slug: string): Promise<void> {
-  if (seenEventIdByBoard.has(slug) || baselinePending.has(slug)) {
+/** Reset cursors and doors on plugin unload/disable so a fresh bind or gateway
+ *  switch cannot inherit stale board cursors. */
+export function unbindCompletionNotify(): void {
+  seenEventIdByBoard.clear()
+  baselinePending.clear()
+  rest = null
+  translate = null
+  osDoor = null
+}
+
+async function ensureBaseline(scope: string, slug: string): Promise<void> {
+  const key = boardCursorKey(scope, slug)
+
+  if (seenEventIdByBoard.has(key) || baselinePending.has(key)) {
     return
   }
 
-  baselinePending.add(slug)
+  baselinePending.add(key)
 
   try {
     const board = (await rest!<{ latest_event_id?: unknown }>(`/board?board=${encodeURIComponent(slug)}`)) as {
       latest_event_id?: unknown
     }
 
-    seenEventIdByBoard.set(slug, typeof board.latest_event_id === 'number' ? board.latest_event_id : 0)
+    seenEventIdByBoard.set(key, typeof board.latest_event_id === 'number' ? board.latest_event_id : 0)
   } catch {
     // Fail-closed: unknown baseline → notifications stay suppressed.
   } finally {
-    baselinePending.delete(slug)
+    baselinePending.delete(key)
   }
 }
 
@@ -142,7 +187,13 @@ function rawErrorFor(kind: string, ev: CompletionEvent): string {
   return kind === 'gave_up' ? trimmed(ev.payload?.error) : ''
 }
 
-function notifyOne(kind: string, spec: { titleKey: string; toast: ToastKind }, ev: CompletionEvent): void {
+interface MatchedTerminalEvent {
+  kind: string
+  spec: { titleKey: string; toast: ToastKind }
+  ev: CompletionEvent
+}
+
+function notifyOne(slug: string, kind: string, spec: { titleKey: string; toast: ToastKind }, ev: CompletionEvent): boolean {
   const taskId = (ev.task_id ?? '').trim()
   const body = bodyFor(kind, ev)
 
@@ -163,13 +214,20 @@ function notifyOne(kind: string, spec: { titleKey: string; toast: ToastKind }, e
   const detail = [taskId, artifactText, rawErrorFor(kind, ev)].filter(Boolean).join(' · ')
   const title = t(spec.titleKey)
   const message = body || taskId || title
-  host.notify({
-    kind: spec.toast,
-    title,
-    message,
-    ...(detail ? { detail } : {}),
-    action: { label: t('notify.openKanban'), onClick: () => host.navigate('/kanban') }
-  })
+  let firedToast = false
+
+  if (!isViewingKanban()) {
+    host.notify({
+      id: `kanban:${slug}:${taskId || kind}`,
+      kind: spec.toast,
+      title,
+      message,
+      ...(detail ? { detail } : {}),
+      durationMs: KANBAN_TOAST_DURATION_MS,
+      action: { label: t('notify.openKanban'), onClick: () => host.navigate('/kanban') }
+    })
+    firedToast = true
+  }
 
   // Native OS notification — the desktop shell fires it only while the user
   // is away from Hermes (the toast above covers the foreground case). Isolated:
@@ -179,25 +237,107 @@ function notifyOne(kind: string, spec: { titleKey: string; toast: ToastKind }, e
   } catch {
     /* swallowed */
   }
+
+  return firedToast
+}
+
+function notifyBurst(slug: string, matched: readonly MatchedTerminalEvent[]): boolean {
+  let topSpec = matched[0].spec
+  const countsByTitle = new Map<string, number>()
+  const taskIds: string[] = []
+  const seenTasks = new Set<string>()
+
+  for (const item of matched) {
+    if (TOAST_SEVERITY[item.spec.toast] > TOAST_SEVERITY[topSpec.toast]) {
+      topSpec = item.spec
+    }
+
+    const label = t(item.spec.titleKey)
+    countsByTitle.set(label, (countsByTitle.get(label) ?? 0) + 1)
+
+    const taskId = (item.ev.task_id ?? '').trim()
+
+    if (taskId && !seenTasks.has(taskId)) {
+      seenTasks.add(taskId)
+      taskIds.push(taskId)
+    }
+  }
+
+  const title = t(topSpec.titleKey)
+  const summaryParts = [...countsByTitle.entries()].map(([label, count]) => `${count} ${label}`)
+  const message = summaryParts.join(' · ')
+  const visibleTasks = taskIds.slice(0, 5)
+  const overflow = taskIds.length - visibleTasks.length
+  const detail = visibleTasks.length
+    ? `${visibleTasks.join(', ')}${overflow > 0 ? ` (+${overflow} more)` : ''}`
+    : ''
+
+  let firedToast = false
+
+  if (!isViewingKanban()) {
+    host.notify({
+      id: `kanban-batch:${slug}`,
+      kind: topSpec.toast,
+      title,
+      message,
+      ...(detail ? { detail } : {}),
+      durationMs: KANBAN_TOAST_DURATION_MS,
+      action: { label: t('notify.openKanban'), onClick: () => host.navigate('/kanban') }
+    })
+    firedToast = true
+  }
+
+  try {
+    osDoor?.notify({ title, body: [message, detail].filter(Boolean).join('\n') })
+  } catch {
+    /* swallowed */
+  }
+
+  return firedToast
+}
+
+/** Deduplicate multiple terminal events for the same task inside one frame,
+ *  keeping the latest event while preserving order for tasks without an id. */
+function dedupeFrameByTask(matched: readonly MatchedTerminalEvent[]): MatchedTerminalEvent[] {
+  const lastIndexByTask = new Map<string, number>()
+
+  for (let i = 0; i < matched.length; i += 1) {
+    const taskId = (matched[i].ev.task_id ?? '').trim()
+
+    if (taskId) {
+      lastIndexByTask.set(taskId, i)
+    }
+  }
+
+  return matched.filter((item, index) => {
+    const taskId = (item.ev.task_id ?? '').trim()
+
+    return !taskId || lastIndexByTask.get(taskId) === index
+  })
 }
 
 /** Consume one /events frame for a board. Returns true when a terminal-event
  *  notification was fired. Never throws: notification failure cannot
  *  interfere with api.ts cache invalidation. */
-export async function onKanbanEventsFrame(slug: string, events?: CompletionEvent[]): Promise<boolean> {
+export async function onKanbanEventsFrame(
+  slug: string,
+  events?: CompletionEvent[],
+  scope = ''
+): Promise<boolean> {
   if (!events?.length || slug === '' || !rest) {
     return false
   }
 
-  await ensureBaseline(slug)
-  const seen = seenEventIdByBoard.get(slug)
+  await ensureBaseline(scope, slug)
+  const key = boardCursorKey(scope, slug)
+  const seen = seenEventIdByBoard.get(key)
 
   if (seen === undefined) {
     return false
   } // fail-closed
 
-  let fired = false
   let cursor = seen
+  const matched: MatchedTerminalEvent[] = []
 
   for (const ev of events) {
     if (typeof ev.id !== 'number' || ev.id <= cursor) {
@@ -205,16 +345,37 @@ export async function onKanbanEventsFrame(slug: string, events?: CompletionEvent
     }
 
     cursor = ev.id
-    seenEventIdByBoard.set(slug, cursor)
+    seenEventIdByBoard.set(key, cursor)
     const spec = TERMINAL_NOTIFY.get(ev.kind ?? '')
 
     if (spec) {
-      try {
-        notifyOne(ev.kind!, spec, ev)
+      matched.push({ kind: ev.kind!, spec, ev })
+    }
+  }
+
+  if (!matched.length) {
+    return false
+  }
+
+  const deduped = dedupeFrameByTask(matched)
+
+  if (deduped.length > KANBAN_BURST_COALESCE_THRESHOLD) {
+    try {
+      return notifyBurst(slug, deduped)
+    } catch {
+      return false
+    }
+  }
+
+  let fired = false
+
+  for (const item of deduped) {
+    try {
+      if (notifyOne(slug, item.kind, item.spec, item.ev)) {
         fired = true
-      } catch {
-        /* swallowed */
       }
+    } catch {
+      /* swallowed */
     }
   }
 

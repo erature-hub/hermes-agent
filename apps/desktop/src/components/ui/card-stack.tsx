@@ -19,6 +19,8 @@ interface CardStackProps<T> {
   /** Surface only. All placements share the geometry and gesture controller. */
   surfaceClassName: string
   expanded?: boolean
+  /** Upper bound on mounted cards when expanded (protects compositor/layout). */
+  maxExpanded?: number
   swipeDirections?: readonly CardStackDirection[]
   onSwipe?: (item: T, direction: CardStackDirection, action: CardStackAction) => void
 }
@@ -39,6 +41,7 @@ export function CardStack<T>({
   children,
   surfaceClassName,
   expanded = false,
+  maxExpanded = 12,
   swipeDirections = NO_SWIPES,
   onSwipe
 }: CardStackProps<T>) {
@@ -52,7 +55,7 @@ export function CardStack<T>({
     setFrontKey(currentKey)
   }, [currentKey])
 
-  const shown = expanded ? items : front ? [front] : []
+  const shown = expanded ? items.slice(0, maxExpanded) : front ? [front] : []
   const reduced = useReducedMotion()
 
   return (
