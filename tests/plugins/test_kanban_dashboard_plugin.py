@@ -670,6 +670,44 @@ def test_bulk_done_refused_by_open_parent_names_it(client):
     assert f"{parent_id} (ready)" in entry["error"], entry
     assert "unsatisfied parent" in entry["error"], entry
 
+def _park_for_a_human(task_id: str) -> None:
+    """Block ``task_id`` for a human on the isolated board the ``client`` uses."""
+    with kbc.connect() as conn:
+        kb.claim_task(conn, task_id)
+        assert kb.block_task(
+            conn, task_id, kind="needs_input", reason="waiting on a human",
+            expected_run_id=kb.get_task(conn, task_id).current_run_id,
+        )
+
+def test_patch_scheduled_refused_for_a_human_park_names_the_gate(client):
+    """Drag-to-Scheduled on a card parked for a human must say why, and hold.
+
+    ``schedule_task`` refuses a live human park (the time lane must not launder
+    it into a deferral). "not valid from current state" would hide the one
+    action that resolves it.
+    """
+    t = client.post("/api/plugins/kanban/tasks", json={"title": "held"}).json()["task"]
+    _park_for_a_human(t["id"])
+
+    r = client.patch(f"/api/plugins/kanban/tasks/{t['id']}", json={"status": "scheduled"})
+
+    assert r.status_code == 409, r.text
+    detail = r.json()["detail"]
+    assert "held for a human" in detail and "needs_input" in detail, detail
+    assert client.get(f"/api/plugins/kanban/tasks/{t['id']}").json()["task"]["status"] == "blocked"
+
+def test_bulk_scheduled_refused_for_a_human_park_names_the_gate(client):
+    """The bulk path names the gate too, instead of a bare refusal."""
+    t = client.post("/api/plugins/kanban/tasks", json={"title": "held"}).json()["task"]
+    _park_for_a_human(t["id"])
+
+    r = client.post("/api/plugins/kanban/tasks/bulk", json={"ids": [t["id"]], "status": "scheduled"})
+
+    assert r.status_code == 200
+    entry = r.json()["results"][0]
+    assert entry["ok"] is False
+    assert "held for a human" in entry["error"], entry
+
 def test_bulk_status_running_rejected(client):
     """Bulk updates must match single-task PATCH: direct 'running' is invalid."""
     t = client.post("/api/plugins/kanban/tasks", json={"title": "x"}).json()["task"]
