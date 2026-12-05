@@ -23,6 +23,8 @@ def test_stamp_uses_built_commit_even_with_dispatch_sha_and_refuses_mismatch(tmp
     # whole package so a new sibling import cannot break the fixture.
     shutil.copytree(ROOT / 'scripts/releases', repo / 'scripts/releases',
                     ignore=shutil.ignore_patterns('__pycache__'))
+    # And the package's own sibling: the shared git-spawn guard.
+    shutil.copy2(ROOT / 'scripts/_host_git.py', repo / 'scripts/_host_git.py')
 
     def git(*args):
         return subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True,

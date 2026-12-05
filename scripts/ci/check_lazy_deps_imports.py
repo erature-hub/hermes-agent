@@ -41,17 +41,32 @@ import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
 _STUB_MODULE = "tools.lazy_deps"
 _DELETED_PARENT = "tools"
 
 
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
+    """One git command in ``root``; an unspawnable git fails the check, never passes it.
+
+    The inventory is the whole basis for this guard, so "could not ask git" is
+    reported through the same exit-2 inventory-error path as a git that ran and
+    refused. It is never an empty inventory, which would report zero offenders.
+    """
+    try:
+        return _host_git.run_git(("-C", str(root), *args), check=False)
+    except _host_git.GitUnavailable as exc:
+        sys.stderr.write(f"inventory failed: git could not be spawned ({exc})\n")
+        raise SystemExit(2) from exc
+
+
 def _tracked_python_files(root: Path) -> list[str]:
     """Tracked ``*.py`` paths (repo-relative, POSIX separators) minus tests/."""
-    proc = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "-z", "--", "*.py"],
-        capture_output=True,
-        check=False,
-    )
+    proc = _git(root, "ls-files", "-z", "--", "*.py")
     if proc.returncode != 0:
         sys.stderr.write(
             f"inventory failed: git ls-files exited {proc.returncode}: "
@@ -59,10 +74,13 @@ def _tracked_python_files(root: Path) -> list[str]:
         )
         raise SystemExit(2)
     names = proc.stdout.decode(errors="replace").split("\0")
-    deleted = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "--deleted", "-z", "--", "*.py"],
-        capture_output=True, check=True,
-    )
+    deleted = _git(root, "ls-files", "--deleted", "-z", "--", "*.py")
+    if deleted.returncode != 0:
+        sys.stderr.write(
+            f"inventory failed: git ls-files --deleted exited {deleted.returncode}: "
+            f"{deleted.stderr.decode(errors='replace').strip()}\n"
+        )
+        raise SystemExit(2)
     removed = set(deleted.stdout.decode(errors="replace").split("\0"))
     files = sorted(
         n.replace("\\", "/")

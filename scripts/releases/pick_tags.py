@@ -2,12 +2,26 @@
 import argparse
 import json
 import re
-import subprocess
+import sys
 from pathlib import Path
+
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
 
 
 def _git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(["git", "-C", str(repo), *args], text=True, encoding="utf-8", timeout=120)
+    """Stripped stdout of one git command, spawned through the shared resolver.
+
+    A spawn failure raises :class:`_host_git.GitUnavailable` (a ``RuntimeError``).
+    :func:`pick_tags` lets it through: sampling "no baselines" from an
+    unreadable remote would publish an empty, plausible-looking plan, and
+    ``main()`` turns it into exit 2 instead.
+    """
+    return _host_git.run_git(
+        ("-C", str(repo), *args), text=True, encoding="utf-8", timeout=120, check=True
+    ).stdout
 
 
 def pick_tags(repo: Path, count: int, exclude: str = "") -> list[str]:
@@ -45,7 +59,12 @@ def main():
     parser.add_argument("--count", type=int, default=3)
     parser.add_argument("--exclude-ref", default="")
     args = parser.parse_args()
-    print(json.dumps(pick_tags(args.repo, args.count, args.exclude_ref)))
+    try:
+        selection = pick_tags(args.repo, args.count, args.exclude_ref)
+    except _host_git.GitUnavailable as exc:
+        print(f"ERROR: git could not be spawned ({exc}); no baselines were sampled", file=sys.stderr)
+        raise SystemExit(2) from exc
+    print(json.dumps(selection))
 
 
 if __name__ == "__main__":

@@ -28,6 +28,8 @@ def _stamp_probe(tmp_path, shell):
     # package so a new sibling import cannot break the fixture.
     shutil.copytree(ROOT / "scripts/releases", repo / "scripts/releases",
                     ignore=shutil.ignore_patterns("__pycache__"))
+    # And the package's own sibling: the shared git-spawn guard.
+    shutil.copy2(ROOT / "scripts/_host_git.py", repo / "scripts/_host_git.py")
     env = dict(os.environ, HOME=str(tmp_path), HERMES_HOME=str(tmp_path / "home"),
                GIT_CONFIG_GLOBAL=str(tmp_path / "gitconfig"), GIT_CONFIG_NOSYSTEM="1")
     (tmp_path / "gitconfig").write_text('[url "file:///staged/serve.git"]\n'

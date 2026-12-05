@@ -21,6 +21,16 @@ from scripts.releases import lanes as lane_set
 from scripts.releases.desktop_targets import MANIFEST_TARGETS
 from scripts.releases.draft_warning import strip_draft_warning
 from scripts.releases.versioning import tag_record
+
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
+# argv[0] the call sites below name git with. `output()` resolves it through
+# `_host_git.run_git`, so this program name never reaches CreateProcess.
+GIT = "git"
+
 SHA = re.compile(r"[a-f0-9]{40}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
 DESKTOP_TARGETS = tuple(f"{platform}/{arch}" for platform, arch in MANIFEST_TARGETS)
@@ -50,7 +60,7 @@ def release_line_contains(commit: str, remote_prefix: str) -> list[str]:
     Empty output means the commit is on no release line. Git matches the
     ``release/*`` pattern across the slash, so ``release/0.22.1`` qualifies.
     """
-    return ["git", "for-each-ref", "--contains", commit, "--format=%(refname)",
+    return [GIT, "for-each-ref", "--contains", commit, "--format=%(refname)",
             *(f"refs/remotes/{remote_prefix}/{branch}" for branch in RELEASE_LINE_BRANCHES)]
 
 
@@ -426,6 +436,19 @@ def read_manifest(url: str, expected_hash: str | None = None, *, expected_origin
 
 
 def output(argv: list[str]) -> str:
+    """Run one child and return its stripped stdout.
+
+    ``argv[0]`` names the program: git goes through the shared resolver (a bare
+    ``"git"`` dies with WinError 5 under an MSIX PATH), everything else spawns
+    as before. A spawn failure raises ``_host_git.GitUnavailable``; every
+    caller here is mid-transaction and must fail rather than read an empty
+    answer as "nothing to publish". A non-zero exit still raises
+    ``CalledProcessError``.
+    """
+    if argv and argv[0] == GIT:
+        return _host_git.run_git(
+            argv[1:], text=True, encoding="utf-8", check=True
+        ).stdout.strip()
     return subprocess.check_output(argv, text=True, encoding="utf-8").strip()
 
 
@@ -489,7 +512,7 @@ def validate_final(final: object, *, version: str, commit: str, claim_tag: str,
 
 
 def tagger_epoch(tag_object: str, run=output) -> int:
-    body = run(["git", "cat-file", "-p", tag_object])
+    body = run([GIT, "cat-file", "-p", tag_object])
     tagger = next((line for line in body.splitlines() if line.startswith("tagger ")), None)
     if tagger is None:
         raise ValueError("Stable claim has no tagger timestamp")
@@ -539,12 +562,12 @@ def check_claim(env: dict, run=output) -> dict:
         raise ValueError("Stable release needs a claim tag")
     check_controller(env)
     claim_ref = f"refs/tags/{claim_tag}"
-    local_object = run(["git", "rev-parse", claim_ref])
-    local_commit = run(["git", "rev-parse", f"{claim_ref}^{{commit}}"])
-    if run(["git", "cat-file", "-t", local_object]) != "tag":
+    local_object = run([GIT, "rev-parse", claim_ref])
+    local_commit = run([GIT, "rev-parse", f"{claim_ref}^{{commit}}"])
+    if run([GIT, "cat-file", "-t", local_object]) != "tag":
         raise ValueError("Stable claim must be an annotated tag")
     remote = dict(line.split()[::-1] for line in run(
-        ["git", "ls-remote", "origin", claim_ref, f"{claim_ref}^{{}}"]
+        [GIT, "ls-remote", "origin", claim_ref, f"{claim_ref}^{{}}"]
     ).splitlines())
     remote_object = remote.get(claim_ref)
     remote_commit = remote.get(f"{claim_ref}^{{}}")
@@ -555,13 +578,13 @@ def check_claim(env: dict, run=output) -> dict:
     if (remote_commit != commit or remote_object != local_object
             or (expected_object and remote_object != expected_object)):
         raise ValueError("Stable claim tag moved")
-    run(["git", "fetch", "origin", *release_line_refspecs("origin")])
+    run([GIT, "fetch", "origin", *release_line_refspecs("origin")])
 
     def on_main(sha: str) -> bool:
         return bool(run(release_line_contains(sha, "origin")))
 
     admitted = admit_claim(claim_tag, commit, on_main=on_main)
-    raw_metadata = run(["git", "tag", "-l", claim_tag, "--format=%(contents)"])
+    raw_metadata = run([GIT, "tag", "-l", claim_tag, "--format=%(contents)"])
     metadata = _claim_metadata(raw_metadata, version=admitted["version"],
                                attempt=admitted["attempt"], commit=commit)
     claim_epoch = tagger_epoch(local_object, run)
@@ -593,7 +616,7 @@ def final_context(env: dict, run=output) -> tuple[str, str, dict]:
         raise ValueError("Final release differs from its claim")
 
     refs = {}
-    for line in run(["git", "ls-remote", "origin",
+    for line in run([GIT, "ls-remote", "origin",
                      f"refs/tags/{claim_tag}", f"refs/tags/{claim_tag}^{{}}",
                      f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"]).splitlines():
         sha, ref = line.split()
@@ -604,22 +627,22 @@ def final_context(env: dict, run=output) -> tuple[str, str, dict]:
             or not refs.get(f"refs/tags/{tag}")):
         raise ValueError("Final release tag custody changed")
 
-    run(["git", "fetch", "origin", *release_line_refspecs("origin"),
+    run([GIT, "fetch", "origin", *release_line_refspecs("origin"),
          f"+refs/tags/{claim_tag}:refs/tags/{claim_tag}",
          f"+refs/tags/{tag}:refs/tags/{tag}"])
     for receipt, expected_object in ((claim_tag, claim_object),
                                      (tag, refs[f"refs/tags/{tag}"])):
-        local_object = run(["git", "rev-parse", f"refs/tags/{receipt}"])
-        if local_object != expected_object or run(["git", "cat-file", "-t", local_object]) != "tag":
+        local_object = run([GIT, "rev-parse", f"refs/tags/{receipt}"])
+        if local_object != expected_object or run([GIT, "cat-file", "-t", local_object]) != "tag":
             raise ValueError("Final release local tag differs from the remote")
     if not run(release_line_contains(commit, "origin")):
         raise ValueError(f"{commit} is not on main or a release/* branch")
     claim = _claim_metadata(
-        run(["git", "tag", "-l", claim_tag, "--format=%(contents)"]),
+        run([GIT, "tag", "-l", claim_tag, "--format=%(contents)"]),
         version=admitted["version"], attempt=admitted["attempt"], commit=commit,
     )
     final = validate_final(
-        tag_record(run(["git", "tag", "-l", tag, "--format=%(contents)"])),
+        tag_record(run([GIT, "tag", "-l", tag, "--format=%(contents)"])),
         version=admitted["version"], commit=commit, claim_tag=claim_tag,
         claim_object=claim_object, claim=claim,
     )
@@ -869,7 +892,7 @@ def authenticated_push(ref: str, env: dict | None = None) -> list[str]:
     env = os.environ if env is None else env
     auth = (["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
             if env.get("GH_TOKEN") else [])
-    return ["git", *auth, "push", "origin", ref]
+    return [GIT, *auth, "push", "origin", ref]
 
 
 def ensure_final_tag(tag: str, commit: str, claim: dict, *, candidate_manifest_sha256: str | None,
@@ -880,36 +903,36 @@ def ensure_final_tag(tag: str, commit: str, claim: dict, *, candidate_manifest_s
         tag, commit, claim, candidate_manifest_sha256, docker_manifest_digest, release_id,
     )
     ref = f"refs/tags/{tag}"
-    remote_raw = run(["git", "ls-remote", "origin", ref, f"{ref}^{{}}"])
+    remote_raw = run([GIT, "ls-remote", "origin", ref, f"{ref}^{{}}"])
     if not remote_raw:
         try:
-            local_object = run(["git", "rev-parse", "--verify", ref])
+            local_object = run([GIT, "rev-parse", "--verify", ref])
         except subprocess.CalledProcessError:
             message = json.dumps(expected, sort_keys=True, separators=(",", ":"))
             run([
-                "git", "-c", "user.name=Hermes Release Automation",
+                GIT, "-c", "user.name=Hermes Release Automation",
                 "-c", "user.email=release-bot@users.noreply.github.com",
                 "tag", "-a", tag, commit, "-m", message,
             ])
         else:
-            if (run(["git", "cat-file", "-t", local_object]) != "tag"
-                    or run(["git", "rev-parse", f"{ref}^{{commit}}"]) != commit
-                    or tag_record(run(["git", "tag", "-l", tag, "--format=%(contents)"])) != expected):
+            if (run([GIT, "cat-file", "-t", local_object]) != "tag"
+                    or run([GIT, "rev-parse", f"{ref}^{{commit}}"]) != commit
+                    or tag_record(run([GIT, "tag", "-l", tag, "--format=%(contents)"])) != expected):
                 raise ValueError("Local final tag collision")
         run(authenticated_push(ref))
-        remote_raw = run(["git", "ls-remote", "origin", ref, f"{ref}^{{}}"])
+        remote_raw = run([GIT, "ls-remote", "origin", ref, f"{ref}^{{}}"])
     remote = dict(line.split()[::-1] for line in remote_raw.splitlines())
     tag_object, peeled = remote.get(ref), remote.get(f"{ref}^{{}}")
     if not tag_object or peeled != commit:
         raise ValueError("Final stable tag points at the wrong commit or is lightweight")
     try:
-        local_object = run(["git", "rev-parse", ref])
+        local_object = run([GIT, "rev-parse", ref])
     except subprocess.CalledProcessError:
-        run(["git", "fetch", "origin", f"{ref}:{ref}"])
-        local_object = run(["git", "rev-parse", ref])
-    if local_object != tag_object or run(["git", "cat-file", "-t", local_object]) != "tag":
+        run([GIT, "fetch", "origin", f"{ref}:{ref}"])
+        local_object = run([GIT, "rev-parse", ref])
+    if local_object != tag_object or run([GIT, "cat-file", "-t", local_object]) != "tag":
         raise ValueError("Final stable tag object differs from the verified remote")
-    metadata = tag_record(run(["git", "tag", "-l", tag, "--format=%(contents)"]))
+    metadata = tag_record(run([GIT, "tag", "-l", tag, "--format=%(contents)"]))
     if metadata != expected:
         raise ValueError("Final stable tag metadata differs from the accepted artifacts")
     return tag_object

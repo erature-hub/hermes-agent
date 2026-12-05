@@ -5,7 +5,6 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tarfile
 import tempfile
@@ -14,6 +13,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+# Shared WinError-5 guard. ``scripts/`` is also deployed flat into
+# ~/.hermes/scripts, so import it by location instead of an import root.
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
 
 
 # Snapshot dirs the sealed agent payload never reads. Tests, docs and CI
@@ -31,15 +37,19 @@ INERT_SNAPSHOT_DIRS = (
 
 
 def snapshot(repo: Path, ref: str, destination: Path, exclude: tuple[str, ...] = ()) -> None:
-    """Archive a resolved git revision without carrying checkout metadata."""
+    """Archive a resolved git revision without carrying checkout metadata.
+
+    A spawn failure raises ``_host_git.GitUnavailable`` (a ``RuntimeError``):
+    an empty destination would otherwise be sealed as a payload with no source.
+    """
     repo, destination = repo.resolve(), destination.resolve()
     if repo == destination or repo.is_relative_to(destination):
         raise ValueError("the snapshot destination must not contain the source checkout")
     with tempfile.TemporaryDirectory(prefix="hermes-archive-") as temp:
         archive = Path(temp) / "source.tar"
         pathspecs = [f":(exclude){name}" for name in exclude]
-        subprocess.run(
-            ["git", "archive", "--format=tar", "--output", str(archive), ref, "--", *pathspecs],
+        _host_git.run_git(
+            ("archive", "--format=tar", "--output", str(archive), ref, "--", *pathspecs),
             cwd=repo, check=True)
         if destination.exists():
             shutil.rmtree(destination)

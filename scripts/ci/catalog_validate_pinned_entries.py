@@ -34,6 +34,15 @@ import sys
 import tempfile
 from pathlib import Path
 
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
+# argv[0] the call sites below name git with. `_run` resolves it through
+# `_host_git.run_git`, so the program name here never reaches CreateProcess.
+GIT = "git"
+
 _FIELDS_SCRIPT = Path(__file__).resolve().with_name("catalog_entry_fields.py")
 _MANIFESTS = ("plugin.yaml", "plugin.yml", "plugin.json")
 # A GitHub fetch. The pattern itself is plain (grep -E): the ajv exemption is applied in Python
@@ -81,12 +90,37 @@ class EntryRejected(Exception):
 
 
 def _run(argv: list[str], timeout: int | None = None, **kwargs) -> subprocess.CompletedProcess:
-    if timeout is not None:
-        argv = ["timeout", str(timeout), *argv]
+    """Run one child with stdin closed; a spawn failure is exit 127, never a pass.
+
+    127 is the code the shell gives an unfindable program, so every caller
+    below already refuses on it — a missing git can never look like a clone or
+    a checkout that succeeded.
+    """
+    command = ["timeout", str(timeout), *argv] if timeout is not None else list(argv)
     try:
-        return subprocess.run(argv, stdin=subprocess.DEVNULL, check=False, **kwargs)
+        if command[0] == GIT:
+            return _spawn_git(command[1:], timeout=None, **kwargs)
+        if command[0] == "timeout" and len(command) > 2 and command[2] == GIT:
+            # The `timeout` wrapper cannot resolve git for us on Windows, so the
+            # same budget is handed to the spawn itself.
+            return _spawn_git(command[3:], timeout=int(command[1]), **kwargs)
+        return subprocess.run(command, stdin=subprocess.DEVNULL, check=False, **kwargs)
     except OSError:
-        return subprocess.CompletedProcess(argv, 127, b"", b"")
+        return subprocess.CompletedProcess(command, 127, b"", b"")
+    except _host_git.GitUnavailable:
+        return subprocess.CompletedProcess(command, 127, b"", b"")
+
+
+def _spawn_git(args: list[str], timeout: int | None, **kwargs) -> subprocess.CompletedProcess:
+    """git through the shared resolver, with the caller's own stream wiring."""
+    if "capture_output" not in kwargs:
+        kwargs["capture_output"] = not ({"stdout", "stderr"} & kwargs.keys())
+    try:
+        return _host_git.run_git(args, stdin=subprocess.DEVNULL, check=False,
+                                 timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        # GNU `timeout` reports an expired budget as 124; keep that contract.
+        return subprocess.CompletedProcess(list(exc.cmd), 124, exc.stdout or b"", exc.stderr or b"")
 
 
 def _substituted(output: bytes) -> str:
@@ -145,16 +179,16 @@ def escaping_symlink(clone_dir: str) -> str | None:
 
 def _checkout_pin(repo: str, sha: str, clone_dir: str) -> None:
     # Full clone (no --depth 1): the pinned sha may not be the branch tip.
-    if _run(["git", "clone", repo, clone_dir], timeout=_CLONE_SECONDS).returncode != 0:
+    if _run([GIT, "clone", repo, clone_dir], timeout=_CLONE_SECONDS).returncode != 0:
         raise EntryRejected(f"clone failed for {repo}")
     # The pin must name a commit object -- a tag-object sha would peel to a commit the reviewer
     # never declared as the pin.
-    kind = _run(["git", "-C", clone_dir, "cat-file", "-t", sha],
+    kind = _run([GIT, "-C", clone_dir, "cat-file", "-t", sha],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if _substituted(kind.stdout) != "commit":
         raise EntryRejected(f"pinned sha {sha} is not a commit object in {repo}")
     # SUPPLY-CHAIN GATE: the pinned sha must be reachable in the repo.
-    if _run(["git", "-C", clone_dir, "checkout", "--detach", sha]).returncode != 0:
+    if _run([GIT, "-C", clone_dir, "checkout", "--detach", sha]).returncode != 0:
         raise EntryRejected(f"pinned sha {sha} is not reachable in {repo}")
 
 

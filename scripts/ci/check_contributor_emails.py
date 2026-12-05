@@ -8,7 +8,8 @@ AUTHOR_MAP in ``scripts/releases/authors_legacy.py``. Maintainer, bot and GitHub
 noreply emails are skipped. Writes the ``contributor-check`` review status
 (scripts/ci/review_status.py).
 
-Exit codes: 0 = every email mapped (or no new commits), 1 = at least one unmapped email.
+Exit codes: 0 = every email mapped (or no new commits), 1 = at least one unmapped email,
+2 = git could not be spawned (attribution is unknown, not "no new commits").
 """
 
 from __future__ import annotations
@@ -21,6 +22,11 @@ from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
 
 from scripts.ci.review_status import action_required, publish
 
@@ -49,10 +55,23 @@ gh api 'search/users?q=EMAIL+in:email' --jq '.items[0].login'
 """
 
 
+class GitFailed(RuntimeError):
+    """git could not be spawned: attribution is unknown, not "no new commits"."""
+
+
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(("git", *args), stdout=subprocess.PIPE, text=True, encoding="utf-8",
-                          errors="replace", stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT,
-                          check=False)
+    """One git read; a spawn failure raises :class:`GitFailed`.
+
+    ``new_author_emails`` reports "no new commits" from an empty listing, and
+    that verdict passes the check — so it may never come from a git that never
+    ran.
+    """
+    try:
+        return _host_git.run_git(args, capture_output=False, stdout=subprocess.PIPE, text=True,
+                                 encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+                                 timeout=GIT_TIMEOUT, check=False)
+    except _host_git.GitUnavailable as exc:
+        raise GitFailed(str(exc)) from exc
 
 
 def new_author_emails() -> list[str] | int:
@@ -101,7 +120,11 @@ def report(missing: list[tuple[str, str]]) -> None:
 
 
 def main() -> int:
-    emails = new_author_emails()
+    try:
+        emails = new_author_emails()
+    except GitFailed as exc:
+        print(f"::error::git could not be spawned ({exc}); contributor attribution is unknown")
+        return 2
     if isinstance(emails, int):
         return emails
     if not emails:

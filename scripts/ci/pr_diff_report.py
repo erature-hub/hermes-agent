@@ -21,6 +21,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
 SCRIPTS = Path(__file__).resolve().parent
 PROMPT_SURFACE_SNAPSHOT = "tests/fixtures/prompt_surface"
 HEADINGS = {"prompt-surface": "## Prompt surface", "lockfile": "## JS lockfile semantic diff"}
@@ -30,22 +35,29 @@ REPORTS = {"prompt-surface": "prompt-surface.md", "lockfile": "lockfile-diff.md"
 
 
 def merge_base() -> str:
-    return subprocess.run(("git", "merge-base", f"origin/{os.environ['BASE_REF']}", "HEAD"),
-                          stdout=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
-                          timeout=GIT_TIMEOUT, check=True).stdout.strip()
+    """The merge base with the PR target; a spawn failure raises ``GitUnavailable``."""
+    return _host_git.run_git(("merge-base", f"origin/{os.environ['BASE_REF']}", "HEAD"),
+                             capture_output=False, stdout=subprocess.PIPE, text=True,
+                             stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT,
+                             check=True).stdout.strip()
 
 
 def extract_base_snapshot(base_sha: str, destination: Path) -> None:
     """Extract the snapshot as committed at the merge base; a base without one leaves it absent."""
     destination.mkdir(parents=True, exist_ok=True)
-    present = subprocess.run(("git", "cat-file", "-e", f"{base_sha}:{PROMPT_SURFACE_SNAPSHOT}"),
-                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                             timeout=GIT_TIMEOUT, check=False)
+    # `cat-file -e` answers "is it there"; a spawn failure answers nothing, and
+    # reading it as "absent" would silently drop the base side of the diff.
+    # capture_output=False: an explicit stderr is mutually exclusive with the
+    # capture_output=True that `_host_git.run_git` defaults to.
+    present = _host_git.run_git(("cat-file", "-e", f"{base_sha}:{PROMPT_SURFACE_SNAPSHOT}"),
+                                capture_output=False, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT, check=False)
     if present.returncode != 0:
         return
-    archive = subprocess.run(("git", "archive", base_sha, PROMPT_SURFACE_SNAPSHOT),
-                             stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                             timeout=GIT_TIMEOUT, check=True).stdout
+    archive = _host_git.run_git(("archive", base_sha, PROMPT_SURFACE_SNAPSHOT),
+                                capture_output=False, stdout=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT,
+                                check=True).stdout
     subprocess.run(("tar", "-x", "-C", str(destination)), input=archive, timeout=GIT_TIMEOUT,
                    check=True)
 
@@ -72,6 +84,11 @@ def main(argv: list[str] | None = None) -> int:
         write_report(args.kind, merge_base(), report)
     except subprocess.CalledProcessError as exc:
         return exc.returncode
+    except _host_git.GitUnavailable as exc:
+        # The report is advisory, but an unreadable base is not "no changes":
+        # the step fails instead of publishing changed=false.
+        print(f"pr-diff-report: git could not be spawned ({exc}); no report written", file=sys.stderr)
+        return 2
     changed = report.is_file() and report.stat().st_size > 0
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
         fh.write(f"changed={'true' if changed else 'false'}\n")

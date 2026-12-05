@@ -10,7 +10,9 @@ touches tooling could neuter the gate vetting it. Contributor email maps are dat
 executes; README/policy/CI PRs with no entry change skip this check.
 
 Writes ``files`` (newline-separated entry paths, empty when none) to ``$GITHUB_OUTPUT``.
-Exit 0 = listed, 1 = not a merge commit or a non-data path in an entry PR, other = git failed.
+Exit 0 = listed, 1 = not a merge commit or a non-data path in an entry PR,
+3 = git could not be spawned (the list is unknown, not empty), other = git
+ran and failed.
 """
 
 from __future__ import annotations
@@ -20,6 +22,12 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path
+
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
 
 _REMOVED_LIST = re.compile(r"/removed\.yaml$")
 _DATA_PATHS = re.compile(r"^(plugin-catalog|contributors/emails)/")
@@ -28,10 +36,23 @@ _DATA_PATHS = re.compile(r"^(plugin-catalog|contributors/emails)/")
 _GIT_SECONDS = 900
 
 
+class GitFailed(RuntimeError):
+    """git could not be spawned: the entry list is unknown, not empty.
+
+    Distinct from "this PR changes no entry": ``main`` reports it as its own
+    non-zero exit instead of admitting a PR it never managed to diff.
+    """
+
+
 def _git_lines(*args: str) -> list[str]:
     # git quotes unusual path bytes itself (core.quotePath), so its output is ASCII.
-    out = subprocess.run(["git", *args], stdout=subprocess.PIPE, encoding="utf-8", check=True,
-                         timeout=_GIT_SECONDS).stdout
+    try:
+        # capture_output=False: `_host_git.run_git` would otherwise set
+        # capture_output=True and subprocess rejects it beside an explicit stdout.
+        out = _host_git.run_git(args, capture_output=False, stdout=subprocess.PIPE,
+                                encoding="utf-8", check=True, timeout=_GIT_SECONDS).stdout
+    except _host_git.GitUnavailable as exc:
+        raise GitFailed(str(exc)) from exc
     return out.rstrip("\n").split("\n") if out.strip("\n") else []
 
 
@@ -51,14 +72,23 @@ def non_data_paths() -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     argparse.ArgumentParser(description="List the catalog entries a PR changes.").parse_args(argv)
-    merge = subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD^2"],
-                           stdout=subprocess.DEVNULL, check=False, timeout=_GIT_SECONDS)
+    try:
+        merge = _host_git.run_git(("rev-parse", "-q", "--verify", "HEAD^2"),
+                                  capture_output=False, stdout=subprocess.DEVNULL,
+                                  check=False, timeout=_GIT_SECONDS)
+    except _host_git.GitUnavailable as exc:
+        # Not exit 1: "git never ran" must not be reported as "this is not a merge commit".
+        print(f"::error::git could not be spawned ({exc}); the PR's changed entries are unknown")
+        return 3
     if merge.returncode != 0:
         print("::error::expected the pull_request merge commit as HEAD")
         return 1
     try:
         changed = changed_entries()
         outside = non_data_paths() if changed else []
+    except GitFailed as exc:
+        print(f"::error::git could not be spawned ({exc}); the PR's changed entries are unknown")
+        return 3
     except subprocess.CalledProcessError as exc:
         return exc.returncode
     if outside:

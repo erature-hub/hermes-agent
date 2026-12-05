@@ -26,6 +26,11 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
 LOCKFILE_EXCLUDES = (":!uv.lock", ":!*.lock", ":!pnpm-lock.yaml", ":!yarn.lock")
 MAX_MATCHES = 10
 
@@ -62,11 +67,23 @@ INDICATORS = (
 UNBOUNDED_DEP = re.compile(r'"[a-zA-Z0-9_-]+(?:\[[^\\]\]*\])?>=[ 0-9.]+"')
 
 
+class GitFailed(RuntimeError):
+    """git could not be spawned, so this PR's diff is unknown.
+
+    An empty diff means "no findings" to every caller below, which is a PASS —
+    the one verdict a supply-chain scan must never invent.
+    """
+
+
 def pr_diff(*pathspec: str) -> str:
-    """Three-dot diff of the PR; a git failure yields an empty diff, as ``|| true`` did."""
+    """Three-dot diff of the PR; a non-zero git exit yields an empty diff, as ``|| true`` did."""
     commits = f"{os.environ['_HERMES_PR_BASE_SHA']}...{os.environ['_HERMES_PR_HEAD_SHA']}"
-    result = subprocess.run(("git", "diff", commits, "--", *pathspec), stdout=subprocess.PIPE,
-                            stdin=subprocess.DEVNULL, timeout=300, check=False)
+    try:
+        result = _host_git.run_git(("diff", commits, "--", *pathspec), capture_output=False,
+                                   stdout=subprocess.PIPE,
+                                   stdin=subprocess.DEVNULL, timeout=300, check=False)
+    except _host_git.GitUnavailable as exc:
+        raise GitFailed(str(exc)) from exc
     return result.stdout.decode("utf-8", "surrogateescape")
 
 
@@ -107,12 +124,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Scan a PR diff for supply-chain risks.")
     parser.add_argument("scan", choices=("patterns", "dependency-bounds"))
     args = parser.parse_args(argv)
-    if args.scan == "patterns":
-        report = critical_findings(pr_diff(".", *LOCKFILE_EXCLUDES))
-        report_name = "supply-chain-findings.md"
-    else:
-        report = "\n".join(unbounded_dependencies(pr_diff("pyproject.toml")))
-        report_name = "supply-chain-unbounded.txt"
+    try:
+        if args.scan == "patterns":
+            report = critical_findings(pr_diff(".", *LOCKFILE_EXCLUDES))
+            report_name = "supply-chain-findings.md"
+        else:
+            report = "\n".join(unbounded_dependencies(pr_diff("pyproject.toml")))
+            report_name = "supply-chain-unbounded.txt"
+    except GitFailed as exc:
+        # No `found=false`: the step's own exit status is what fails the gate.
+        print(f"::error::git could not be spawned ({exc}); this PR's diff is unscanned")
+        return 3
     _set_found(bool(report))
     if report:
         _write_report(report_name, report)

@@ -37,6 +37,11 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
 MAX_BYTES = 500 * 1024
 ALLOWLIST = ".github/blob-size-allowlist.txt"
 _GITLINK = "160000"
@@ -66,8 +71,17 @@ class Offender:
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> str:
-    proc = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, encoding="utf-8",
-                          errors="surrogateescape", stdin=subprocess.DEVNULL, timeout=300, check=False)
+    """One git command in ``repo``, spawned through the shared resolver.
+
+    A spawn failure is a ``GitError`` — the same exit-2 "git or usage error"
+    outcome as a git that ran and refused — never an empty change set.
+    """
+    try:
+        proc = _host_git.run_git(args, cwd=repo, text=True, encoding="utf-8",
+                                 errors="surrogateescape", stdin=subprocess.DEVNULL,
+                                 timeout=300, check=False)
+    except _host_git.GitUnavailable as exc:
+        raise GitError(f"git {' '.join(args)}: could not be spawned ({exc})") from exc
     if check and proc.returncode != 0:
         raise GitError(f"git {' '.join(args)}: {proc.stderr.strip()}")
     return proc.stdout
@@ -142,9 +156,12 @@ def _sniff_binary(path: Path) -> bool:
 def _sizes(repo: Path, blobs: list[str]) -> dict[str, int]:
     if not blobs:
         return {}
-    proc = subprocess.run(["git", "cat-file", "--batch-check=%(objectname) %(objectsize)"], cwd=repo,
-                          input="\n".join(blobs) + "\n", capture_output=True, text=True,
-                          encoding="utf-8", timeout=300, check=False)
+    try:
+        proc = _host_git.run_git(("cat-file", "--batch-check=%(objectname) %(objectsize)"), cwd=repo,
+                                 input="\n".join(blobs) + "\n", capture_output=True, text=True,
+                                 encoding="utf-8", timeout=300, check=False)
+    except _host_git.GitUnavailable as exc:
+        raise GitError(f"git cat-file --batch-check: could not be spawned ({exc})") from exc
     if proc.returncode != 0:
         raise GitError(f"git cat-file --batch-check: {proc.stderr.strip()}")
     sizes: dict[str, int] = {}
