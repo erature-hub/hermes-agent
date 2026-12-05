@@ -46,6 +46,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
 ROOT = Path(__file__).resolve().parent.parent
 MARKER = "detached-spawn: ok"
 # The helper itself: the one place a detached spawn is the point.
@@ -120,10 +125,13 @@ def _marked(src_lines: list[str], lineno: int) -> bool:
 
 def _tracked_files(root: Path) -> list[Path]:
     try:
-        out = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--", *SCAN_TREES, *SCAN_ROOT_FILES],
-                             capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL, timeout=60).stdout
-    except (OSError, subprocess.SubprocessError) as exc:
-        # Fail closed: scanning nothing would report "no detached spawns".
+        out = _host_git.run_git(
+            ["ls-files", "-z", "--", *SCAN_TREES, *SCAN_ROOT_FILES],
+            cwd=root, text=True, encoding="utf-8", check=True,
+            stdin=subprocess.DEVNULL, timeout=60).stdout
+    except (_host_git.GitUnavailable, OSError, subprocess.SubprocessError) as exc:
+        # Fail closed: scanning nothing would report "no detached spawns". A git that never ran
+        # and a git that refused both land here — either way the inventory is unknown, not empty.
         raise RuntimeError(f"cannot list the tracked files under {root}: {exc}") from exc
     return [root / rel for rel in out.split("\0") if rel.endswith(".py")]
 

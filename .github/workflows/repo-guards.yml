@@ -115,6 +115,16 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/check_lazy_deps_imports.py
 
+      # A bare `"git"` is resolved by CreateProcess through PATH, which on a Hermes host leads
+      # with the MSIX install root that a non-packaged Python may not execute (WinError 5);
+      # scripts/_host_git.py resolves one it can spawn. Per-file tests protect only the files
+      # they name, so this parses every tracked scripts/*.py and classifies each "git" literal
+      # by AST context: a new bare spawn — or the `GIT = "git"` / home-grown-resolver
+      # indirection a grep cannot see — fails on the PR that adds it.
+      - name: Reject bare-git spawns in scripts/
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/check_bare_git_spawns.py
+
       # ── Pull requests: unrelated histories ────────────────────────────────────────────────
 
       # PR #25045 was merged from a branch disconnected from main's history; GitHub's merge UI

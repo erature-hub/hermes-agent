@@ -2,20 +2,32 @@
 
 A tree is a revision (``"abc123"``) or ``None`` for the working tree. Both sides are read
 through the same functions so base and head are measured identically.
+
+Every spawn goes through ``scripts/_host_git.py``: a bare ``"git"`` is resolved by
+``CreateProcess`` through PATH, and on an MSIX host PATH leads with a packaged
+``ucrt64\\bin`` a non-packaged Python may not execute (``PermissionError``
+``[WinError 5]``). A spawn failure raises ``_host_git.GitUnavailable`` (a
+``RuntimeError``), which ``cli.main`` turns into exit 2 — a measurement that
+never ran is never reported as a clean tree.
 """
 
 from __future__ import annotations
 
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(_SCRIPTS_DIR))
+import _host_git
+
 
 def git(repo: Path, *args: str, check: bool = True) -> str:
-    proc = subprocess.run(
-        ["git", *args],
+    proc = _host_git.run_git(
+        args,
         cwd=repo,
-        capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -97,15 +109,22 @@ def changed_files(repo: Path, base: str, head: str | None) -> list[Change]:
 
 
 def read_file(repo: Path, tree: str | None, path: str) -> str | None:
+    """The file's text at ``tree``, or None when the tree genuinely has no such path.
+
+    ``tree is None`` reads the working tree. At a revision the two answers are
+    kept apart: a non-zero ``git show`` is "git ran and said no file there" ->
+    ``None``, while a git that never started raises ``GitUnavailable``. Returning
+    ``None`` for the second case would make an unreadable base look like a file
+    that does not exist, and the caller would score it as new/absent.
+    """
     if tree is None:
         try:
             return (repo / path).read_text(encoding="utf-8-sig", errors="replace")
         except (FileNotFoundError, IsADirectoryError):
             return None
-    proc = subprocess.run(
-        ["git", "show", f"{tree}:{path}"],
+    proc = _host_git.run_git(
+        ["show", f"{tree}:{path}"],
         cwd=repo,
-        capture_output=True,
         stdin=subprocess.DEVNULL,
         timeout=60,
         check=False,

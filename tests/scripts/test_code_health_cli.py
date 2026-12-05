@@ -30,6 +30,7 @@ _GUARD_SCRIPTS = (
     "scripts/ci/check_os_marker_fakes.py", "scripts/check-case-collisions.py",
     "scripts/ci/check_lazy_deps_imports.py", "scripts/ci/check_profile_archive_boundary.py",
     "scripts/ci/check_agents_md_size.py", "scripts/ci/check_blob_size.py",
+    "scripts/ci/check_bare_git_spawns.py",
 )
 # Files a guard imports at module level beyond its own tree. `scripts/_host_git.py`
 # is the shared git-spawn resolver: it lives beside `scripts/ci/`, so it must be
@@ -391,6 +392,9 @@ def test_hooks_run_with_msys_path_conversion_disabled(tmp_path):
 @pytest.mark.parametrize("job, files", [
     ("case-collisions", {"pkg/Notes.md": "a\n", "pkg/NOTES.md": "b\n"}),
     ("lazy-deps", {"pkg/uses.py": "import tools.lazy_deps\n"}),
+    ("bare-git-spawns", {"scripts/uses.py":
+                         'import subprocess\n\n\ndef run():\n'
+                         '    return subprocess.run(["git", "status"], check=False)\n'}),
     ("profile-archives", {"pkg/export.tar.gz": "not really\n"}),
     ("blob-size", {"pkg/shot.png": "\0" * (600 * 1024)}),
 ])

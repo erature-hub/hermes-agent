@@ -379,3 +379,33 @@ def test_submit_reads_the_status_as_the_submission_spells_it():
     cli = _CamelCli("PendingCommit")
     submit("verified/Store-1.2.3.msixbundle", product_id="9NTEST", run=cli)
     assert "msstore submission delete 9NTEST --no-confirm" in cli.names()
+
+
+def test_a_store_cli_call_that_never_answers_fails_the_run(monkeypatch):
+    """HX006: a hung ``msstore`` child must raise StoreError, not hold the release run."""
+    import subprocess
+
+    from scripts.releases import store
+
+    def _hang(argv, **kwargs):
+        assert kwargs["timeout"] == store._CLI_TIMEOUT
+        raise subprocess.TimeoutExpired(cmd=argv, timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(store.subprocess, "run", _hang)
+    with pytest.raises(store.StoreError, match="timed out"):
+        store._cli_run(["msstore", "submission", "get", "--productId", "9NTEST"])
+
+
+def test_the_git_branch_of_cli_run_is_bounded_too(monkeypatch):
+    from scripts.releases import store
+
+    seen = {}
+
+    def _unavailable(args, **kwargs):
+        seen.update(kwargs)
+        raise store._host_git.GitUnavailable("git never ran")
+
+    monkeypatch.setattr(store._host_git, "run_git", _unavailable)
+    with pytest.raises(store.StoreError, match="could not be spawned"):
+        store._cli_run([store.GIT, "rev-parse", "HEAD"])
+    assert seen["timeout"] == store._CLI_TIMEOUT

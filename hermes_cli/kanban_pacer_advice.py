@@ -146,7 +146,9 @@ def read_advice(
     """
     path = _advice_path(board)
     try:
-        raw = path.read_text(encoding="utf-8")
+        # utf-8-sig: a BOM written by a Windows editor must not make this read fail
+        # (json.loads rejects it) and silently drop the pacer's advice.
+        raw = path.read_text(encoding="utf-8-sig")
     except (OSError, ValueError):
         return None
     try:
