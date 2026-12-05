@@ -360,6 +360,11 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if max_retries is not None and max_retries < 1:
         return _err(f"kanban: --max-retries must be >= 1 (got {max_retries}); "
                     "use 1 to trip on the first failure.", 2)
+    from hermes_cli.kanban_assignee_guard import assignee_advisory, assignee_refusal
+
+    refusal = assignee_refusal(args.assignee)
+    if refusal:
+        return _err(f"kanban: {refusal}", 2)
     with kbc.connect_closing() as conn:
         task_id = kb.create_task(
             conn, title=args.title, body=body, assignee=args.assignee,
@@ -379,6 +384,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
                              if is_dispatcher_owned_worker_context() else None),
         )
         task = kb.get_task(conn, task_id)
+    advisory = assignee_advisory(args.assignee)
+    if advisory:
+        print(f"\n⚠  {advisory}", file=sys.stderr)
     if getattr(args, "json", False):
         _print_json(_task_to_dict(task))
     else:
@@ -572,6 +580,11 @@ def _cmd_show(args: argparse.Namespace) -> int:
 
 def _cmd_assign(args: argparse.Namespace) -> int:
     profile = _none_profile(args.profile)
+    from hermes_cli.kanban_assignee_guard import assignee_refusal
+
+    refusal = assignee_refusal(profile)
+    if refusal:
+        return _err(f"kanban: {refusal}", 2)
     with kbc.connect_closing() as conn:
         ok = kb.assign_task(conn, args.task_id, profile)
     return _ok_or_err(ok, f"no such task: {args.task_id}",
@@ -608,6 +621,11 @@ def _cmd_reclaim(args: argparse.Namespace) -> int:
 def _cmd_reassign(args: argparse.Namespace) -> int:
     profile = _none_profile(args.profile)
     reclaim = bool(getattr(args, "reclaim", False))
+    from hermes_cli.kanban_assignee_guard import assignee_refusal
+
+    refusal = assignee_refusal(profile)
+    if refusal:
+        return _err(f"kanban: {refusal}", 2)
     with kbc.connect_closing() as conn:
         ok = kb.reassign_task(conn, args.task_id, profile, reclaim_first=reclaim, reason=getattr(args, "reason", None))
     return _ok_or_err(
