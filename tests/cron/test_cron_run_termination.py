@@ -47,28 +47,33 @@ def _halt_result() -> dict:
 
 
 def _run_owned_job(job, tmp_path, db=None):
-    """Run ``run_job`` through the production owner bridge (gateway.session_cron.execute)."""
+    """Run ``run_job`` through the production owner bridge (gateway.session_cron.execute).
+
+    Mirrors ``tests/cron/test_scheduler.py``'s own harness: the authority carries a
+    ``persistence`` handle (the store the cron run opens), and the fake store is the
+    ``open_persistence`` seam cron's session-db acquisition goes through.
+    """
     from gateway.session_contract import SessionRef
     from gateway.session_cron import current_execution, execute
-    from hermes_state_registry import acquire, release
+    from persistence_assembly import profile_scope
 
     ref = SessionRef("test-profile", "canonical-cron-session")
     admission_id = "cron-owner-admission"
     request_id = "cron-owner-request"
-    owns_db = db is None
-    if owns_db:
-        db = acquire(tmp_path / "state.db")
-        db.create_session(ref.session_id, source="cron")
-    else:
-        db.db_path = str(tmp_path / "state.db")
+    persistence = SimpleNamespace(
+        scope=profile_scope(home=tmp_path),
+        serves_same_store=lambda _store: True,
+        sessions=getattr(db, "sessions", None),
+    )
     authority = SimpleNamespace(
-        db=db,
+        persistence=persistence,
         sessions={ref.session_id: SimpleNamespace(source=SimpleNamespace(user_id="cron-owner"))},
         pending_results={},
     )
     row = {
         "admission_id": admission_id, "request_id": request_id,
-        "principal_id": "cron-owner", "payload": {"text": ""},
+        "principal_id": "cron-owner", "owner_epoch": 1, "generation": 1,
+        "payload": {"text": ""},
     }
     policy = SimpleNamespace(request_json=json.dumps({
         "cron_job": job, "extra_prompt": None, "request_id": request_id,
@@ -86,18 +91,14 @@ def _run_owned_job(job, tmp_path, db=None):
         assert current_execution() is previous
         return tuple(authority.pending_results[admission_id]["result"]["cron_result"])
 
-    try:
-        return asyncio.run(run())
-    finally:
-        if owns_db:
-            release(db)
+    return asyncio.run(run())
 
 
 @contextlib.contextmanager
 def _job_patches(tmp_path, run_conversation):
     """The seams ``run_job`` needs: config, provider, session store and the agent class."""
     fake_db = MagicMock()
-    fake_db.get_compression_tip.side_effect = lambda session_id: session_id
+    fake_db.handle.lineage.tip.side_effect = lambda session_id: session_id
     mock_agent = MagicMock()
     mock_agent.run_conversation.side_effect = run_conversation
     base = [
@@ -105,7 +106,7 @@ def _job_patches(tmp_path, run_conversation):
         patch("cron.scheduler_delivery._resolve_origin", return_value=None),
         patch("hermes_cli.env_loader.load_hermes_dotenv"),
         patch("hermes_cli.env_loader.reset_secret_source_cache"),
-        patch("hermes_state_registry.acquire", return_value=fake_db),
+        patch("persistence_assembly.open_persistence", return_value=fake_db.handle),
         patch(
             "hermes_cli.runtime_provider.resolve_runtime_provider",
             return_value={
@@ -191,7 +192,7 @@ class TestGuardrailHaltBooking:
         assert "terminal" in error
         assert "Tell me how you'd like to proceed" not in output
         # The session is closed with the halt as its reason, not "cron_complete".
-        assert fake_db.end_session.call_args[0][1] == rt.GUARDRAIL_HALT_END_REASON
+        assert fake_db.handle.sessions.end.call_args[0][1] == rt.GUARDRAIL_HALT_END_REASON
 
     def test_the_operator_alert_is_a_failure_notice(self, tmp_path):
         job = {"id": "575caf8a2f75", "name": "aisuite-pr-triage", "prompt": "triage"}
@@ -215,7 +216,7 @@ class TestGuardrailHaltBooking:
             success, _output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert (success, final_response, error) == (True, "done", None)
-        assert fake_db.end_session.call_args[0][1] == "cron_complete"
+        assert fake_db.handle.sessions.end.call_args[0][1] == "cron_complete"
 
 
 class TestRuntimeCapParsing:
@@ -346,7 +347,7 @@ class TestRuntimeCapStopsTheRun:
                 # The agent is still unwinding in a worker thread, so the session is finalized by
                 # that worker's done-callback (deferred teardown): wait for it, don't assume.
                 agent.interrupt.side_effect = lambda *_a, **_k: release.set()
-                _wait_for(lambda: fake_db.end_session.called)
+                _wait_for(lambda: fake_db.handle.sessions.end.called)
         finally:
             release.set()
 
@@ -354,8 +355,8 @@ class TestRuntimeCapStopsTheRun:
         assert final_response == ""
         assert "max_runtime_seconds" in error
         assert elapsed < 5.0
-        assert _wait_for(lambda: fake_db.end_session.called)
-        assert fake_db.end_session.call_args[0][1] == rt.RUNTIME_CAP_END_REASON
+        assert _wait_for(lambda: fake_db.handle.sessions.end.called)
+        assert fake_db.handle.sessions.end.call_args[0][1] == rt.RUNTIME_CAP_END_REASON
 
     def test_the_cap_notice_does_not_blame_the_provider(self):
         job = {"id": "575caf8a2f75", "name": "aisuite-pr-triage"}

@@ -7,6 +7,7 @@ import asyncio
 from contextvars import ContextVar
 from dataclasses import asdict, replace
 import json
+import logging
 import os
 from pathlib import Path
 import threading
@@ -16,6 +17,8 @@ from gateway.session_persistence import authority_persistence
 from persistence.authority.bindings import cron_request_id
 from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
 from persistence.core.errors import AuthorityRefusal
+
+logger = logging.getLogger(__name__)
 
 _execution: ContextVar[tuple | None] = ContextVar('cron_owner_execution', default=None)
 _owners = {}
@@ -155,6 +158,29 @@ def _create(authority, actor, params):
 # ``gateway.errors.cron_session_read_only``, rendered in the owning profile's language.
 CRON_SESSION_READ_ONLY_SURFACE = {'layer': 'gateway', 'code': 'cron_session_read_only', 'retryable': False}
 
+# The error prefix an orphaned fire books. The failure-notice composer keys on it BEFORE the
+# provider classifier (the same rule the inactivity and runtime-cap branches follow), so an
+# orphan is never re-diagnosed as a model-service fault.
+_ORPHANED_ERROR_PREFIX = 'CronOrphanedFire: '
+
+
+def _partial_state_sentence(summary) -> str:
+    """One line of plain state for the failure notice: what ran, what was still running."""
+    done = len(summary.get('done') or ())
+    in_flight = len(summary.get('in_flight') or ())
+    total = int(summary.get('tool_calls') or 0)
+    if total == 0:
+        return ('the run was interrupted before any tool call completed; '
+                'nothing is known to have run')
+    parts = [f'{done} of {total} tool calls completed']
+    if in_flight:
+        parts.append(f'{in_flight} were still in flight')
+    last = str(summary.get('last_activity') or '').strip().rstrip('.')
+    if last:
+        parts.append(f'last progress: {last[:200]}')
+    return '; '.join(parts)
+
+
 # Run-side verdicts run_job stamps on the job dict for the firing scheduler's bookkeeping tail
 # (cron/quota_hold.py parks past a closed usage window; cron/unreachable_retry.py re-runs a
 # never-reached model or a turn the locked store stopped before any tool ran). They cross the
@@ -241,10 +267,64 @@ async def operation(authority, name, params, actor=None):
         result = saved['result'].get('cron_result') if saved else None
         flags = (saved['result'].get('cron_job_flags') or {}) if saved else {}
         if result is None:
-            result = [False, '', '', row.get('outcome') or 'unknown_execution']
+            # The admission settled WITHOUT a result: the fire was orphaned (its owner was
+            # killed) and the recovery settled it interrupted. Its transcript survived, so the
+            # partial state is readable — report it instead of booking an empty run.
+            result = _orphaned_fire_result(authority, row, ref)
     from cron.scheduler_liveness import owner_progress
     return {'status': row['status'], 'result': result, 'job_flags': flags,
             'progress_at': owner_progress.get(row['request_id'].rsplit(':', 1)[-1])}
+
+
+def _job_display_name(job_id: str) -> str:
+    """The job's name for a report heading, falling back to its id.
+
+    The report is read by a person: "aisuite-pr-triage" says which lane was interrupted where
+    a bare id does not. A job that no longer exists falls back to the id rather than failing.
+    """
+    try:
+        from cron.jobs import get_job
+        job = get_job(job_id)
+    except Exception as exc:  # health: allow BLE001 -- a heading must never fail the report
+        logger.debug('Cron job %r has no readable name for the interrupted report: %s', job_id, exc)
+        return job_id
+    if job:
+        return str(job.get('name') or job_id)
+    return job_id
+
+
+def _orphaned_fire_result(authority, row, ref):
+    """The cron result for an admission that settled without one: a partial-state report.
+
+    A fire orphaned by a gateway restart used to book ``[False, '', '', outcome]`` -- an EMPTY
+    output document (a 0-byte file under the job's output dir) and a bare "interrupted" notice.
+    The operator was pointed at a file with nothing in it, so every orphan was an information
+    blackout: no way to tell which reviews had already been posted.
+
+    The transcript outlives the fire, so the partial state IS available: the tool calls that
+    came back, the ones still in flight, and the agent's last own words. This builds that
+    report and hands it over as the run's output document, so the report file is never empty
+    and the failure notice can name what had already run.
+
+    Fails OPEN to the old empty result: a report that cannot be built must never be the reason
+    a recovery does not settle.
+    """
+    outcome = row.get('outcome') or 'unknown_execution'
+    try:
+        from cron.interrupted_report import partial_state_report, summarize_transcript
+        from gateway.session_persistence import authority_persistence
+
+        store = authority_persistence(authority)
+        rows = store.messages.read_transcript(ref.session_id)
+        summary = summarize_transcript(rows)
+        request_id = str(row.get('request_id') or '')
+        job_id = request_id.split(':')[1] if request_id.count(':') >= 2 else (ref.session_id or '')
+        report = partial_state_report(
+            job_name=_job_display_name(job_id), job_id=job_id,
+            summary=summary, session_id=ref.session_id)
+        return [False, report, '', f'{_ORPHANED_ERROR_PREFIX}{_partial_state_sentence(summary)}']
+    except Exception:  # health: allow BLE001 -- a report that cannot be built must not block recovery
+        return [False, '', '', outcome]
 
 
 def _read_admission(store, admission_id, with_result):

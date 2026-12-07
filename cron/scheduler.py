@@ -43,6 +43,7 @@ from cron.worker_bootstrap import WORKER_MARKER, finish_worker_boot
 from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_cli.observability.shared_metrics_gateway import note_cron_execution, note_cron_skipped
 from cron.env_settings import cron_env_setting
+from cron import interrupted_report
 from cron import run_termination
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import (
@@ -292,6 +293,14 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     _terminal_notice = run_termination.failure_notice(job_name, job_id, text)
     if _terminal_notice is not None:
         return _terminal_notice
+
+    # A fire orphaned by a gateway restart: the owner that ran it was killed, so the fire
+    # settled interrupted. Recognised BEFORE the provider classifier (its text names the
+    # interruption, never a provider), and the notice carries the PARTIAL STATE -- what the
+    # fire had already done -- so the operator is not left with a bare "interrupted".
+    _orphan_notice = interrupted_report.orphaned_fire_notice(job_name, job_id, text)
+    if _orphan_notice is not None:
+        return _orphan_notice
 
     # no_agent jobs never reach a model, so provider errors are structurally impossible for them:
     # gate on job MODE before classifying, or a script's own wording ("429", "timed out") would
