@@ -142,9 +142,17 @@ def owner_has_live_cron_fire(home: Path, pid: int) -> bool:
         try:
             from cron.executions import list_executions
             from cron.jobs import use_cron_store
+            from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
-            with use_cron_store(store_home):
-                rows = list_executions(limit=200)
+            # The ledger resolves its path from the ACTIVE HERMES_HOME, so scoping the cron
+            # store alone would read the launch home's ledger for every profile (and the live
+            # fire would never be found). Scope BOTH, the way the scheduler scopes a profile tick.
+            home_token = set_hermes_home_override(str(store_home))
+            try:
+                with use_cron_store(store_home):
+                    rows = list_executions(limit=200)
+            finally:
+                reset_hermes_home_override(home_token)
         except Exception as exc:  # health: allow BLE001 -- an unreadable ledger must not wedge the host
             logger.debug("Cron ledger for %s unreadable while checking the owner's live fire: %s",
                          store_home, exc)

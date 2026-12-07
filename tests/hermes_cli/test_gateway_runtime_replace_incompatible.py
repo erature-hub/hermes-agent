@@ -268,3 +268,36 @@ def test_a_served_profiles_live_fire_is_found(home, tmp_path, monkeypatch):
 
     with use_cron_store(served):
         assert replace.owner_has_live_cron_fire(Path(home), 7777) is True
+
+
+def test_the_guard_scopes_the_ledger_to_each_profile_home(home, tmp_path, monkeypatch):
+    """The ledger resolves its path from the ACTIVE HERMES_HOME, not the cron store.
+
+    Scoping only the cron store would read the LAUNCH home's ledger for every profile, so a
+    served profile's live fire would never be found and the guard would protect nothing --
+    which is the whole failure it exists to prevent. This test pins the scoping that makes the
+    per-profile scan real: the ledger is read with EACH profile's home active, in turn.
+    """
+    import cron.executions as executions
+    from cron.jobs import use_cron_store
+
+    served = tmp_path / "profiles" / "vox"
+    (served / "cron").mkdir(parents=True)
+    seen_homes = []
+
+    def fake_list(**kw):
+        # Report the home the ledger path actually resolved to.
+        from hermes_constants import get_hermes_home
+        seen_homes.append(str(get_hermes_home()))
+        # Only the SERVED profile's ledger carries the live fire.
+        return [_ledger_row(7777, "running")] if str(get_hermes_home()) == str(served) else []
+
+    monkeypatch.setattr(executions, "list_executions", fake_list)
+    monkeypatch.setattr(replace, "_cron_store_homes", lambda _h: [Path(home), served])
+
+    with use_cron_store(served):
+        assert replace.owner_has_live_cron_fire(Path(home), 7777) is True
+    # The scan scoped the ledger to more than one home, and the served profile's home was one
+    # of them -- so a fire owned by a SERVED profile is found, not just the launch home's.
+    assert len(set(seen_homes)) > 1, seen_homes
+    assert str(served) in seen_homes, seen_homes
