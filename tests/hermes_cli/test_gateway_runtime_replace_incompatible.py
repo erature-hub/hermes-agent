@@ -169,3 +169,102 @@ def test_replacement_never_targets_itself(home, monkeypatch):
     monkeypatch.setattr(replace, "_install_root", lambda: home)
     monkeypatch.setattr(replace, "_identify", lambda h, timeout: (home, _owner_payload(home, os.getpid(), 1)))
     assert replace.replace_incompatible_owner(home, deadline=time.monotonic() + 5) == "owner_unverified"
+
+
+# --------------------------------------------------------------------------
+# a gateway running a cron fire is NOT replaced
+# --------------------------------------------------------------------------
+def _ledger_row(pid, status, job_id="pr-triage"):
+    """One cron EXECUTION LEDGER row: the owner's attempt, still open."""
+    return {"job_id": job_id, "pid": pid, "status": status,
+            "process_started_at": "2026-12-06T08:36:29.197503-06:00",
+            "process_id": "proc-1", "claimed_at": "2026-12-06T08:36:29.197503-06:00"}
+
+
+def test_an_owner_with_a_live_cron_fire_is_not_replaced(home, owner, monkeypatch):
+    """The fire dies with the owner, and every review it had not posted dies with it.
+
+    Measured on the vox aisuite-pr-triage lane: a gateway killed mid-fire left three PRs
+    half-reviewed and no record of which, so the operator could not tell whether a review
+    was already posted. The ledger names the owner pid and the open attempt, and it survives
+    the owner's death -- so it is the evidence a WEDGED owner (which cannot answer a
+    control-socket query) still provides.
+    """
+    import time
+    monkeypatch.setattr(replace, "_install_root", lambda: home)
+    monkeypatch.setattr(replace, "owner_has_live_cron_fire", lambda h, pid: True)
+
+    refusal = replace.replace_incompatible_owner(home, deadline=time.monotonic() + 5)
+
+    assert refusal == "owner_busy"
+    assert owner.poll() is None, "the owner must be alive: it was not replaced"
+
+
+def test_the_ledger_evidence_is_the_owners_own_open_attempt(home, monkeypatch):
+    """The guard reads the LEDGER: an open attempt owned by this pid is a live fire."""
+    from cron import executions
+    from cron.jobs import use_cron_store
+
+    rows = [_ledger_row(4242, "running")]
+    monkeypatch.setattr(executions, "list_executions", lambda **kw: rows)
+    (home / "cron").mkdir(parents=True, exist_ok=True)
+
+    with use_cron_store(home):
+        assert replace.owner_has_live_cron_fire(home, 4242) is True
+        # Another owner's fire is not this owner's.
+        assert replace.owner_has_live_cron_fire(home, 9999) is False
+
+
+def test_a_finished_attempt_is_not_a_live_fire(home, monkeypatch):
+    """A COMPLETED attempt is history: it must not block a replacement forever."""
+    from cron import executions
+    from cron.jobs import use_cron_store
+
+    monkeypatch.setattr(executions, "list_executions",
+                        lambda **kw: [_ledger_row(4242, "completed")])
+    (home / "cron").mkdir(parents=True, exist_ok=True)
+
+    with use_cron_store(home):
+        assert replace.owner_has_live_cron_fire(home, 4242) is False
+
+
+def test_an_unreadable_ledger_fails_open(home, monkeypatch):
+    """A guard that cannot read its evidence must never wedge a host.
+
+    The guard exists to save a fire, not to block a replacement. An unreadable ledger
+    (no store, a locked file, a vanished profile) leaves the old behaviour alone.
+    """
+    from cron import executions
+    from cron.jobs import use_cron_store
+
+    def boom(**kw):
+        raise OSError("locked")
+
+    monkeypatch.setattr(executions, "list_executions", boom)
+    (home / "cron").mkdir(parents=True, exist_ok=True)
+
+    with use_cron_store(home):
+        assert replace.owner_has_live_cron_fire(home, 4242) is False
+
+
+def test_a_served_profiles_live_fire_is_found(home, tmp_path, monkeypatch):
+    """One gateway ticks EVERY profile's store, so its fires live in each profile's ledger.
+
+    Reading only the launch home would miss a served profile's live fire -- which is exactly
+    the lane that got orphaned (the vox aisuite-pr-triage fire ran under the vox profile's
+    own cron store while the gateway that owned it was the launch-home one).
+    """
+    from cron import executions
+    from cron.jobs import use_cron_store
+
+    served = tmp_path / "profiles" / "vox"
+    (served / "cron").mkdir(parents=True)
+    monkeypatch.setattr(executions, "list_executions", lambda **kw: [_ledger_row(7777, "running")])
+
+    def fake_homes(_home):
+        return [Path(home), served]
+
+    monkeypatch.setattr(replace, "_cron_store_homes", fake_homes)
+
+    with use_cron_store(served):
+        assert replace.owner_has_live_cron_fire(Path(home), 7777) is True
