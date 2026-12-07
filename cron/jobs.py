@@ -1715,6 +1715,26 @@ def _normalize_reasoning_effort(value: Any) -> Optional[str]:
 
 # Normalizers for create_job (all fields) / update_job (present fields). Invalid values raise BEFORE
 # storing.
+def _normalize_max_runtime_seconds(value: Any) -> Optional[int]:
+    """A job's own wall-clock budget in whole seconds, or None for "no cap".
+
+    The value is validated HERE, at the store's edge, so an unusable budget is refused where the
+    operator set it rather than silently ignored at run time (a cap of 0 or -5 that reads as "no
+    cap" would leave the job unbounded while the operator believes it is bounded).
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("max_runtime_seconds must be a positive number of seconds.")
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("max_runtime_seconds must be a positive number of seconds.") from None
+    if seconds <= 0:
+        raise ValueError("max_runtime_seconds must be greater than 0 (omit it for no cap).")
+    return seconds
+
+
 _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "model": _normalize_job_optional_text,
     "provider": _normalize_job_optional_text,
@@ -1732,6 +1752,7 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "grace_minutes": jobs_time.normalize_grace_minutes,
     "catch_up": _normalize_catch_up,
     "wrap_response": normalize_wrap_response,
+    "max_runtime_seconds": _normalize_max_runtime_seconds,
 }
 _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     # [] is an explicit zero-tool allowlist and must survive the update path as [] too (#82010).
@@ -1747,6 +1768,7 @@ _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "grace_minutes": jobs_time.normalize_grace_minutes,
     "catch_up": _normalize_catch_up,
     "wrap_response": normalize_wrap_response,
+    "max_runtime_seconds": _normalize_max_runtime_seconds,
 }
 
 
@@ -1802,6 +1824,7 @@ def create_job(
     timezone: Optional[str] = None,
     grace_minutes: Optional[int] = None,
     wrap_response: Optional[bool] = None,
+    max_runtime_seconds: Optional[int] = None,
 ) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
 
@@ -1814,7 +1837,9 @@ def create_job(
     interpreter: absolute/``~`` Python for ``.py`` script/monitor_script, validated at run time
     (a venv can be rebuilt or moved after creation). timezone: IANA key pinning the schedule's
     wall clock (None/'' = inherit the profile zone). grace_minutes: catch-up window override
-    (0 = never catch up). wrap_response: None inherits cron.wrap_response, a bool overrides it."""
+    (0 = never catch up). wrap_response: None inherits cron.wrap_response, a bool overrides it.
+    max_runtime_seconds: this job's own wall-clock budget for ONE run; the run is stopped at it
+    and booked as a failure naming the cap (None = no cap)."""
     if not isinstance(paused, bool):
         raise ValueError("paused must be a boolean.")
     if paused_reason is not None and not isinstance(paused_reason, str):
@@ -1906,6 +1931,7 @@ def create_job(
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
         ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
+        ("max_runtime_seconds", f["max_runtime_seconds"]),
     ):
         if value is not None:
             job[key] = value
