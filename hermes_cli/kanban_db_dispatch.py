@@ -623,6 +623,30 @@ def heartbeat_worker(
     return True
 
 
+def _apply_shared_server_runtime_default(conn: sqlite3.Connection, task_id: str, assignee: Optional[str]) -> None:
+    """Give a card on a SHARED LOCAL inference server a runtime cap when it has none.
+
+    An unbounded worker on a shared local server may hold the server's KV slot
+    for hours and starve every other client on it -- including unattended cron
+    lanes (t_f8a73166 held a 233,878-token slot on :8888 and killed the
+    aisuite-pr-triage lane). The card's own ``--max-runtime`` always wins; this
+    only fills in the silent-forever case.
+
+    Lives here, not in the sibling module, so the sibling stays free of the
+    dispatcher's write-transaction helper and ``_dispatch_lane_task`` keeps its
+    current cyclomatic complexity.
+    """
+    from hermes_cli.kanban_shared_server_runtime import apply_shared_server_runtime_default
+
+    try:
+        with _kb.write_txn(conn):
+            apply_shared_server_runtime_default(conn, task_id, assignee)
+    except (OSError, sqlite3.Error):
+        # A failed default leaves the card unbounded, which is the pre-fix
+        # behaviour; it must never fail the dispatch tick itself.
+        _kb._log.warning("kanban: shared-server runtime default failed for %s", task_id, exc_info=True)
+
+
 def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
     """Terminate workers whose per-task ``max_runtime_seconds`` has elapsed.
 
@@ -2039,6 +2063,12 @@ def _dispatch_lane_task(
         result.spawned.append((task_id, assignee, ""))
         _count_spawn(assignee)
         return True
+    # A card whose worker runs against a SHARED LOCAL inference server gets a runtime
+    # cap when the operator set none: an unbounded worker may hold the server's KV
+    # slot for hours and starve every other client on it (t_f8a73166 held a 233,878-token
+    # slot on :8888 and killed the aisuite-pr-triage cron lane). The card's own cap
+    # always wins; this only fills in the silent-forever case.
+    _apply_shared_server_runtime_default(conn, task_id, assignee)
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task  # reassigned since the gates: CAS loses (#147534)
     claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
     if claimed is None:
