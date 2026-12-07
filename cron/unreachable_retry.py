@@ -82,6 +82,27 @@ def is_model_unreachable_failure(exc: BaseException, agent: Any = None) -> bool:
     return _is_transient_provider_resolve_error(exc)
 
 
+def is_midstream_cut_failure(
+    exc: BaseException, agent: Any = None, result: Any = None,
+) -> bool:
+    """True when the provider stream died mid-flight and the run proved side-effect free.
+
+    The upstream accepted the request and then closed the connection before the body
+    finished, so the turn produced no assistant turn at all. The same proof the ladder
+    needs before it may repeat a fire applies: no model call completed and no tool ran.
+    Without this, one truncated body costs the lane its whole schedule period — the four
+    sage crons each sat at a 3-to-9-deep failure_streak for days on it.
+    """
+    if int(getattr(agent, "session_api_calls", 0) or 0) > 0:
+        return False
+    # A tool that already ran is a side effect: repeating the fire could double it.
+    if isinstance(result, dict) and result.get("tool_calls_attempted"):
+        return False
+    from cron.scheduler_preflight import is_transient_stream_cut_error
+
+    return is_transient_stream_cut_error(exc)
+
+
 def is_session_storage_busy_failure(result: Any) -> bool:
     """True for a locked-store turn failure no tool of the turn ran before.
 
@@ -115,7 +136,7 @@ def flag_transient_retry_failure(
     if (job.get("script") or job.get("monitor_script") or job.get("monitor_url")
             or job.get("manual_run_prompt") or extra_fire.is_extra(job)):
         return None
-    if is_model_unreachable_failure(exc, agent):
+    if is_model_unreachable_failure(exc, agent) or is_midstream_cut_failure(exc, agent, result):
         job["_model_unreachable"] = True
         return MODEL_UNREACHABLE_CAUSE
     if is_session_storage_busy_failure(result):

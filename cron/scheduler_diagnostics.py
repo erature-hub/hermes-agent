@@ -14,7 +14,30 @@ def format_run_error(exc: BaseException) -> str:
     traceback_text = redact_sensitive_text(
         "".join(format_exception(exc)), force=True, redact_url_credentials=True,
     )
-    return f"## Error\n\n```\n{traceback_text}\n```\n"
+    return f"## Error\n\n```\n{traceback_text}\n```\n" + _recovery_note(exc)
+
+
+def _recovery_note(exc: BaseException) -> str:
+    """Name a mid-stream cut and the recovery it triggers, in the run's own document.
+
+    The bare ``RuntimeError`` a cut produces says nothing about what happened or what the
+    scheduler did about it, so the next occurrence costs a log dive. Name the shape (the
+    stream died mid-flight, before any assistant turn) and the bounded re-run that follows,
+    so the document reads as a diagnosis.
+    """
+    try:
+        from cron.scheduler_preflight import is_transient_stream_cut_error
+    except Exception:  # health: allow BLE001 -- a diagnostic must never mask the failure it describes
+        return ""
+    if not is_transient_stream_cut_error(exc):
+        return ""
+    return (
+        "\n## Recovery\n\n"
+        "The provider stream was cut mid-flight, before the turn produced any assistant\n"
+        "output (no model call completed, no tool ran). This is a transport fault, not a\n"
+        "model refusal: the run is scheduled to re-fire on a bounded 5/15/30-minute ladder\n"
+        "instead of waiting for its next scheduled period.\n"
+    )
 
 
 def external_worker_stderr_tail(path: Path) -> str:
