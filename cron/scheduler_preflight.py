@@ -617,6 +617,19 @@ def prepare_no_agent_delivery(job: dict, job_id: str) -> None:
         logger.debug("Job '%s': no_agent delivery dry run failed", job_id, exc_info=True)
 
 
+def _preflight_check_local_server_health(job: dict, cfg: dict) -> Optional[str]:
+    """READ-ONLY probe: is the job's SHARED LOCAL inference server answering?
+
+    A wedged local server (down, mid-model-load, out of KV cache) fails EVERY
+    client, so an unattended lane on it should refuse to start rather than
+    spend 81 minutes rediscovering the condition one request at a time. The
+    check fails OPEN: it only blocks on an affirmative "did not answer" verdict.
+    """
+    from cron.local_provider_health import local_server_health_reason
+
+    return local_server_health_reason(job, cfg)
+
+
 def _preflight_job_config(job: dict, cfg: dict) -> Optional[str]:
     """Pre-dispatch validation: return a reason (missing key, unconfigured delivery, unready skill)
     so the caller refuses BEFORE building agent machinery or burning an LLM call. Every check fails
@@ -628,7 +641,11 @@ def _preflight_job_config(job: dict, cfg: dict) -> Optional[str]:
     for name, check in (
         ("provider_key", lambda: _preflight_check_provider_key(job, cfg)),
         ("skills", lambda: _preflight_check_skills(job)),
-        ("delivery", lambda: _preflight_check_delivery(job))):
+        ("delivery", lambda: _preflight_check_delivery(job)),
+        # A lane on a SHARED LOCAL inference server fails fast when that server is
+        # not answering, instead of burning its whole wall-clock budget rediscovering
+        # a wedged server one request at a time (#t_5e5eff79).
+        ("local_server_health", lambda: _preflight_check_local_server_health(job, cfg))):
         try:
             reason = check()
         except Exception:

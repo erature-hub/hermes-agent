@@ -37,54 +37,18 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Optional
 
-#: Loopback hosts that can front a locally-served model.
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"})
+from hermes_cli.inference_server import (
+    is_cloud_model as _is_cloud_model,
+    is_loopback_base_url as _is_loopback,
+    resolved_model as _resolved_model,
+    shared_local_provider as _shared_local_provider,
+)
 
 #: The shipped cap for a card on a shared local inference server: 45 minutes.
 #: Long enough for ordinary card work, short enough that one card cannot sit
 #: on a shared KV slot for hours. An operator can override it per card with
 #: ``--max-runtime``; this default only applies when nothing else was set.
 DEFAULT_SHARED_SERVER_MAX_RUNTIME_SECONDS = 2700
-
-#: A model served by a local proxy but backed by the provider's cloud.
-_CLOUD_MODEL_SUFFIX = ":cloud"
-
-
-def _is_loopback(base_url: str) -> bool:
-    """True when ``base_url`` points at this host."""
-    if not base_url:
-        return False
-    text = base_url.strip().lower()
-    if text.startswith("http://"):
-        text = text[len("http://"):]
-    elif text.startswith("https://"):
-        text = text[len("https://"):]
-    host = text.split("/", 1)[0]
-    if host.startswith("["):
-        host = host.split("]", 1)[0] + "]"
-    else:
-        host = host.split(":", 1)[0]
-    return host in _LOOPBACK_HOSTS
-
-
-def _is_cloud_model(model: str) -> bool:
-    """True when the model is a cloud model proxied through a local endpoint."""
-    return bool(model) and model.strip().lower().endswith(_CLOUD_MODEL_SUFFIX)
-
-
-def _resolved_model(cfg: dict) -> tuple[Optional[str], Optional[str]]:
-    """The (provider id, model) a profile actually uses.
-
-    ``model.default`` is the profile's chosen model; ``model.provider`` says
-    which provider entry serves it. When the profile names no default model,
-    the provider entry's own ``default_model`` is used.
-    """
-    model_cfg = cfg.get("model") or {}
-    providers = cfg.get("providers") or {}
-    provider_id = model_cfg.get("provider")
-    entry = providers.get(provider_id) or {} if isinstance(providers, dict) else {}
-    model = model_cfg.get("default") or entry.get("default_model") or entry.get("model")
-    return provider_id, model if isinstance(model, str) else None
 
 
 def shared_server_provider(config: dict) -> Optional[str]:
@@ -93,17 +57,7 @@ def shared_server_provider(config: dict) -> Optional[str]:
     Pure: takes a parsed profile config so the rule is testable without a
     filesystem.
     """
-    if not isinstance(config, dict):
-        return None
-    provider_id, model = _resolved_model(config)
-    providers = config.get("providers") or {}
-    entry = providers.get(provider_id) or {} if isinstance(providers, dict) else {}
-    base_url = entry.get("base_url") or (config.get("model") or {}).get("base_url")
-    if not isinstance(base_url, str) or not _is_loopback(base_url):
-        return None
-    if _is_cloud_model(model or ""):
-        return None
-    return provider_id
+    return _shared_local_provider(config)
 
 
 def profile_uses_shared_local_server(profile: str) -> bool:
