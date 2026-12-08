@@ -213,6 +213,160 @@ def test_the_recovery_state_reflects_a_refused_ladder(tmp_cron_home):
     assert state["tool_calls"] == 2
 
 
+# ── the decline reason must be the REAL one ───────────────────────────────
+# "Not re-fired" is a status; the operator needs the WHY. The old document always
+# said "a repeat could double a tool's side effect" — which is false on at least
+# three of the four decline causes (ladder exhausted, manual fire, repeat budget
+# spent), and those three are runs that executed NO tool at all.
+
+
+def test_the_decline_reason_is_side_effects_when_a_tool_ran(tmp_cron_home):
+    """A cut after a tool ran: the reason is the side effect, and it is named."""
+    from cron import unreachable_retry as ur
+
+    job = create_job("nightly report", "every 24h")
+    agent = type("A", (), {"session_api_calls": 3})()
+    result = {"failed": True, "tool_calls_attempted": 2}
+    cause = ur.flag_transient_retry_failure(
+        job, RuntimeError("[WinError 109] The pipe has been ended"), agent, result)
+    assert cause is None
+    state = ur.stream_cut_recovery_state(
+        job, RuntimeError("[WinError 109] The pipe has been ended"), agent, result, cause)
+    assert state is not None
+    assert state["decline_reason"] == ur.DECLINE_SIDE_EFFECTS
+
+
+def test_the_decline_reason_is_the_ladder_exhausted(tmp_cron_home):
+    """A pristine cut whose ladder is spent: NOT a side-effect story."""
+    from cron import unreachable_retry as ur
+
+    job = create_job("nightly report", "every 24h")
+    # Burn all three rungs, as a provider that keeps cutting does.
+    job[ur.STATE_KEY] = {"attempt": len(ur.RETRY_DELAYS_SECONDS), "at": None,
+                         "expr": None, "cause": ur.MODEL_UNREACHABLE_CAUSE}
+    agent = type("A", (), {"session_api_calls": 0})()
+    cause = ur.flag_transient_retry_failure(
+        job, RuntimeError("[WinError 109] The pipe has been ended"), agent, None)
+    assert cause == ur.MODEL_UNREACHABLE_CAUSE
+    state = ur.stream_cut_recovery_state(
+        job, RuntimeError("[WinError 109] The pipe has been ended"), agent, None, cause)
+    assert state is not None
+    assert state["side_effect_free"] is True
+    assert state["retry_scheduled"] is False
+    assert state["decline_reason"] == ur.DECLINE_LADDER_EXHAUSTED
+
+
+def test_the_decline_reason_is_a_manual_fire(tmp_cron_home):
+    """A run-now is not repeated by the ladder: say so."""
+    from cron import unreachable_retry as ur
+
+    job = create_job("nightly report", "every 24h")
+    job["fire_claim"] = {"extra_slot": "2026-12-08T00:00:00+00:00"}
+    agent = type("A", (), {"session_api_calls": 0})()
+    cause = ur.flag_transient_retry_failure(
+        job, RuntimeError("[WinError 109] The pipe has been ended"), agent, None)
+    assert cause is None
+    state = ur.stream_cut_recovery_state(
+        job, RuntimeError("[WinError 109] The pipe has been ended"), agent, None, cause)
+    assert state is not None
+    assert state["side_effect_free"] is True
+    assert state["decline_reason"] == ur.DECLINE_MANUAL_FIRE
+
+
+def test_the_decline_reason_is_the_repeat_budget(tmp_cron_home):
+    """A job that has run its last allowed time is not re-fired."""
+    from cron import unreachable_retry as ur
+
+    job = create_job("nightly report", "every 24h", repeat=1)
+    job["repeat"] = {"times": 1, "completed": 1}
+    agent = type("A", (), {"session_api_calls": 0})()
+    cause = ur.flag_transient_retry_failure(
+        job, RuntimeError("[WinError 109] The pipe has been ended"), agent, None)
+    assert cause == ur.MODEL_UNREACHABLE_CAUSE
+    state = ur.stream_cut_recovery_state(
+        job, RuntimeError("[WinError 109] The pipe has been ended"), agent, None, cause)
+    assert state is not None
+    assert state["retry_scheduled"] is False
+    assert state["decline_reason"] == ur.DECLINE_REPEAT_BUDGET
+
+
+def test_a_pristine_declined_cut_never_claims_a_side_effect(tmp_cron_home):
+    """The regression this card exists for: no tool ran, so no side effect story."""
+    from cron.scheduler_diagnostics import format_run_error
+
+    doc = format_run_error(
+        RuntimeError("[WinError 109] The pipe has been ended"),
+        {"model_calls": 0, "tool_calls": 0, "side_effect_free": True,
+         "retry_scheduled": False, "decline_reason": "ladder_exhausted",
+         "fallback_route": None},
+    )
+    assert "NOT re-fired" in doc
+    assert "ladder was already exhausted" in doc
+    assert "side effect" not in doc
+    assert "double" not in doc
+    # And it must not claim a mid-turn cut: nothing ran mid-turn.
+    assert "mid-turn" not in doc
+
+
+def test_a_manual_fire_decline_says_manual(tmp_cron_home):
+    """The operator is told the run was a run-now, not that a tool might repeat."""
+    from cron.scheduler_diagnostics import format_run_error
+
+    doc = format_run_error(
+        RuntimeError("[WinError 109] The pipe has been ended"),
+        {"model_calls": 0, "tool_calls": 0, "side_effect_free": True,
+         "retry_scheduled": False, "decline_reason": "manual_fire",
+         "fallback_route": None},
+    )
+    assert "manual run-now" in doc
+    assert "side effect" not in doc
+
+
+def test_a_repeat_budget_decline_says_repeat_budget(tmp_cron_home):
+    """The third distinct decline reason gets its own sentence."""
+    from cron.scheduler_diagnostics import format_run_error
+
+    doc = format_run_error(
+        RuntimeError("[WinError 109] The pipe has been ended"),
+        {"model_calls": 0, "tool_calls": 0, "side_effect_free": True,
+         "retry_scheduled": False, "decline_reason": "repeat_budget",
+         "fallback_route": None},
+    )
+    assert "repeat budget" in doc
+    assert "side effect" not in doc
+
+
+def test_a_side_effect_decline_still_names_the_side_effect(tmp_cron_home):
+    """The one decline where a side effect IS real still says so."""
+    from cron.scheduler_diagnostics import format_run_error
+
+    doc = format_run_error(
+        RuntimeError("[WinError 109] The pipe has been ended"),
+        {"model_calls": 3, "tool_calls": 2, "side_effect_free": False,
+         "retry_scheduled": False, "decline_reason": "side_effects",
+         "fallback_route": None},
+    )
+    assert "mid-turn" in doc
+    assert "3 model call(s)" in doc
+    assert "2 tool call(s)" in doc
+    assert "NOT re-fired" in doc
+
+
+def test_an_unknown_decline_reason_still_names_no_re_fire(tmp_cron_home):
+    """An unrecognised reason degrades to "the scheduler declined it"."""
+    from cron.scheduler_diagnostics import format_run_error
+
+    doc = format_run_error(
+        RuntimeError("[WinError 109] The pipe has been ended"),
+        {"model_calls": 0, "tool_calls": 0, "side_effect_free": True,
+         "retry_scheduled": False, "decline_reason": "something-new",
+         "fallback_route": None},
+    )
+    assert "NOT re-fired" in doc
+    assert "the scheduler declined it" in doc
+    assert "side effect" not in doc
+
+
 def test_the_recovery_state_is_none_for_a_non_cut(tmp_cron_home):
     """A model refusal is not a cut: no recovery state at all."""
     from cron import unreachable_retry as ur

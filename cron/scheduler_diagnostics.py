@@ -33,10 +33,15 @@ def _recovery_note(exc: BaseException, recovery: dict | None = None) -> str:
     * a cut before any assistant turn (no model call completed, no tool dispatched) is
       side-effect free, so the bounded 5/15/30-minute ladder re-fires the lane;
     * a cut later in a long turn is not side-effect free, so the lane waits for its next
-      scheduled occurrence and the document says exactly that.
+      scheduled occurrence and the document says exactly that;
+    * a cut that was side-effect free but still not re-fired (the ladder was exhausted,
+      the fire was a manual run-now, the repeat budget was spent) names THAT reason —
+      never a phantom "a repeat could double a tool's side effect" on a run that ran
+      no tool.
 
     A document that claims a re-run the scheduler refused tells the operator a recovery is
-    coming when none is.
+    coming when none is; a document that names the wrong reason sends the operator after a
+    side effect that never happened.
     """
     try:
         from cron.scheduler_preflight import is_transient_stream_cut_error
@@ -74,13 +79,44 @@ def _recovery_note(exc: BaseException, recovery: dict | None = None) -> str:
         if tool_calls:
             progressed.append(f"{tool_calls} tool call(s) had already run")
         detail = " and ".join(progressed)
-        lines.append(
-            " The cut happened mid-turn"
-            + (f", after {detail}" if detail else "")
-            + ", so the run is not provably side-effect free and is NOT re-fired: the lane"
-            " waits for its next scheduled occurrence. A repeat could double a tool's side"
-            " effect, so the scheduler declined it."
+        # The decline reason is the scheduler's own, not a guess: the run document must
+        # name WHY no re-run was parked. Claiming a side effect that never happened
+        # ("a repeat could double a tool's side effect" on a run that ran no tool)
+        # sends the operator after a phantom.
+        from cron.unreachable_retry import DECLINE_REASONS
+
+        reason = recovery.get("decline_reason")
+        reason_text = DECLINE_REASONS.get(str(reason or ""), DECLINE_REASONS["unknown"])
+        # Whether the run was side-effect free is a FACT of the run (model calls and
+        # tool calls), not a property of the decline reason. Trust the recorded flag
+        # when present, else derive it from the counts — an older caller that hands in
+        # no flag must not be told a tool ran when none did.
+        flagged = recovery.get("side_effect_free")
+        side_effect_free = (
+            bool(flagged) if flagged is not None else (model_calls == 0 and tool_calls == 0)
         )
+        if not side_effect_free:
+            headline = (
+                " The cut happened mid-turn"
+                + (f", after {detail}" if detail else "")
+                + ", so the run is not provably side-effect free and is NOT re-fired:"
+                f" {reason_text}."
+            )
+        else:
+            # Side-effect free (or the decline has nothing to do with side effects):
+            # do NOT call it a mid-turn cut and do NOT imply a tool ran.
+            facts = []
+            if model_calls == 0:
+                facts.append("no model call completed")
+            if tool_calls == 0:
+                facts.append("no tool ran")
+            detail = f" ({', '.join(facts)})" if facts else ""
+            headline = (
+                " The cut happened before the turn produced any assistant output" + detail
+                + ", so the run is provably side-effect free, but it is NOT re-fired:"
+                f" {reason_text}."
+            )
+        lines.append(headline)
     route = recovery.get("fallback_route")
     if route and (route.get("provider") or route.get("model")):
         lines.append(
