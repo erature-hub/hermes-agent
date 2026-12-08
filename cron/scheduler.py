@@ -2532,9 +2532,10 @@ def run_job(
         # Bounded automatic re-runs (cron/unreachable_retry.py): flag failures proven
         # side-effect-free (model never reached, or session storage locked before any
         # tool ran) so bookkeeping can re-run instead of waiting a full period.
+        retry_cause = None
         try:
             from cron.unreachable_retry import flag_transient_retry_failure
-            flag_transient_retry_failure(job, e, agent, result)
+            retry_cause = flag_transient_retry_failure(job, e, agent, result)
             # Provider usage window closed for a known duration (cron/quota_hold.py): flag it so the
             # bookkeeping tail parks the job past the window instead of re-firing into it (#89376).
             from cron.quota_hold import hold_seconds_from_failure
@@ -2547,9 +2548,18 @@ def run_job(
         if _audit is not None:
             _audit.write(result, error_msg)
         from cron.scheduler_diagnostics import format_run_error
+        # The run document reports the recovery the scheduler ACTUALLY chose (the ladder
+        # engaged, or declined), never one inferred from the error text: a cut late in a
+        # long turn is not re-fired, and a document that promises a re-run there is a lie.
+        recovery = None
+        try:
+            from cron.unreachable_retry import stream_cut_recovery_state
+            recovery = stream_cut_recovery_state(job, e, agent, result, retry_cause)
+        except Exception:  # a diagnostic must never mask the real failure
+            logger.debug("Job '%s': stream-cut recovery state failed", job_id)
         output = (
             _run_doc_header(job, f"{job_name} (FAILED)", job_id, prompt)
-            + format_run_error(e)
+            + format_run_error(e, recovery)
         )
         return False, output, "", error_msg
 

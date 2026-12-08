@@ -9,21 +9,34 @@ from agent.redact import redact_sensitive_text
 _WORKER_STDERR_TAIL_CHARS = 1500
 
 
-def format_run_error(exc: BaseException) -> str:
-    """Retain chained causes without capturing locals or exposing URL credentials."""
+def format_run_error(exc: BaseException, recovery: dict | None = None) -> str:
+    """Retain chained causes without capturing locals or exposing URL credentials.
+
+    ``recovery`` is the scheduler's decision about this failure (see
+    ``cron.unreachable_retry.stream_cut_recovery_state``): the run document reports what
+    the scheduler actually did, so it cannot promise a recovery that was refused.
+    """
     traceback_text = redact_sensitive_text(
         "".join(format_exception(exc)), force=True, redact_url_credentials=True,
     )
-    return f"## Error\n\n```\n{traceback_text}\n```\n" + _recovery_note(exc)
+    return f"## Error\n\n```\n{traceback_text}\n```\n" + _recovery_note(exc, recovery)
 
 
-def _recovery_note(exc: BaseException) -> str:
-    """Name a mid-stream cut and the recovery it triggers, in the run's own document.
+def _recovery_note(exc: BaseException, recovery: dict | None = None) -> str:
+    """Name a mid-stream cut and the recovery the scheduler actually chose.
 
     The bare ``RuntimeError`` a cut produces says nothing about what happened or what the
     scheduler did about it, so the next occurrence costs a log dive. Name the shape (the
-    stream died mid-flight, before any assistant turn) and the bounded re-run that follows,
-    so the document reads as a diagnosis.
+    stream died mid-flight) and the recovery that followed — which depends on the decision
+    the scheduler made, not on the error text alone:
+
+    * a cut before any assistant turn (no model call completed, no tool dispatched) is
+      side-effect free, so the bounded 5/15/30-minute ladder re-fires the lane;
+    * a cut later in a long turn is not side-effect free, so the lane waits for its next
+      scheduled occurrence and the document says exactly that.
+
+    A document that claims a re-run the scheduler refused tells the operator a recovery is
+    coming when none is.
     """
     try:
         from cron.scheduler_preflight import is_transient_stream_cut_error
@@ -31,13 +44,51 @@ def _recovery_note(exc: BaseException) -> str:
         return ""
     if not is_transient_stream_cut_error(exc):
         return ""
-    return (
-        "\n## Recovery\n\n"
-        "The provider stream was cut mid-flight, before the turn produced any assistant\n"
-        "output (no model call completed, no tool ran). This is a transport fault, not a\n"
-        "model refusal: the run is scheduled to re-fire on a bounded 5/15/30-minute ladder\n"
-        "instead of waiting for its next scheduled period.\n"
-    )
+    if not recovery:
+        # No decision was handed in (an older caller, or the scheduler could not classify
+        # the failure): report the shape and nothing more.
+        return (
+            "\n## Recovery\n\n"
+            "The provider stream was cut mid-flight. This is a transport fault, not a model\n"
+            "refusal.\n"
+        )
+    model_calls = int(recovery.get("model_calls") or 0)
+    tool_calls = int(recovery.get("tool_calls") or 0)
+    lines = ["\n## Recovery\n\n", "The provider stream was cut mid-flight."]
+    if recovery.get("retry_scheduled"):
+        facts = []
+        if model_calls == 0:
+            facts.append("no model call completed")
+        if tool_calls == 0:
+            facts.append("no tool ran")
+        detail = f" ({', '.join(facts)})" if facts else ""
+        lines.append(
+            f" The cut happened before the turn produced any assistant output{detail}, so the run"
+            " is scheduled to re-fire on a bounded 5/15/30-minute ladder instead of waiting for"
+            " its next scheduled period."
+        )
+    else:
+        progressed = []
+        if model_calls:
+            progressed.append(f"{model_calls} model call(s) had already completed")
+        if tool_calls:
+            progressed.append(f"{tool_calls} tool call(s) had already run")
+        detail = " and ".join(progressed)
+        lines.append(
+            " The cut happened mid-turn"
+            + (f", after {detail}" if detail else "")
+            + ", so the run is not provably side-effect free and is NOT re-fired: the lane"
+            " waits for its next scheduled occurrence. A repeat could double a tool's side"
+            " effect, so the scheduler declined it."
+        )
+    route = recovery.get("fallback_route")
+    if route and (route.get("provider") or route.get("model")):
+        lines.append(
+            f"\nThe run had already switched to the fallback provider "
+            f"`{route.get('model') or '?'}` via `{route.get('provider') or '?'}`; that route's\n"
+            "stream is the one that was cut."
+        )
+    return "".join(lines) + "\n"
 
 
 def external_worker_stderr_tail(path: Path) -> str:

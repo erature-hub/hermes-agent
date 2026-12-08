@@ -103,6 +103,75 @@ def is_midstream_cut_failure(
     return is_transient_stream_cut_error(exc)
 
 
+def stream_cut_recovery_state(
+    job: dict[str, Any], exc: BaseException, agent: Any = None, result: Any = None,
+    cause: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """What the scheduler will ACTUALLY do about a mid-stream cut, for the run document.
+
+    The run document must report the decision the scheduler made, not a guess from the
+    error text. Two things make those different:
+
+    * a cut on the FIRST turn (no model call completed, no tool dispatched) is side-effect
+      free, so the bounded ladder may repeat the fire;
+    * a cut LATER in a long turn is not (the turn may already have dispatched tools), and
+      the lane simply waits for its next scheduled occurrence.
+
+    A document that promises a re-run in the second case tells the operator a recovery is
+    coming when none is. ``cause`` is what :func:`flag_transient_retry_failure` decided
+    (it refuses the ladder for manual run-nows and script/monitor sources); ``will_retry``
+    is the same predicate the scheduler uses to decide whether the automatic re-run is
+    really pending, so the document and the delivery notice cannot disagree.
+
+    Returns ``None`` when the failure is not a transport cut at all.
+    """
+    from cron.scheduler_preflight import is_transient_stream_cut_error
+
+    if not is_transient_stream_cut_error(exc):
+        return None
+    model_calls = int(getattr(agent, "session_api_calls", 0) or 0)
+    tool_calls = 0
+    if isinstance(result, dict):
+        try:
+            tool_calls = int(result.get("tool_calls_attempted") or 0)
+        except (TypeError, ValueError):
+            tool_calls = 0
+    side_effect_free = model_calls == 0 and tool_calls == 0
+    # The ladder's own two gates, in the order the scheduler applies them:
+    #   1. flag_transient_retry_failure accepted the failure (``cause`` is not None) —
+    #      it refuses manual run-nows, script/monitor sources, and side-effected runs;
+    #   2. will_retry(job) — the ladder still has a rung, the job is recurring, and the
+    #      schedule has not already overtaken the re-run.
+    # Both must hold for a re-fire to actually be scheduled.
+    eligible = cause is not None and side_effect_free
+    retry_scheduled = False
+    if eligible:
+        try:
+            retry_scheduled = bool(will_retry(job))
+        except Exception:  # health: a diagnostic must never mask the failure it describes
+            retry_scheduled = False
+    fallback_route = None
+    route = getattr(agent, "_provider_fallback_route", None)
+    if route:
+        try:
+            fb_model, fb_provider = route
+        except (TypeError, ValueError):
+            fb_model, fb_provider = "", ""
+        fallback_route = {"provider": str(fb_provider or ""), "model": str(fb_model or "")}
+    elif getattr(agent, "_provider_fallback_active", False):
+        fallback_route = {
+            "provider": str(getattr(agent, "provider", "") or ""),
+            "model": str(getattr(agent, "model", "") or ""),
+        }
+    return {
+        "model_calls": model_calls,
+        "tool_calls": tool_calls,
+        "side_effect_free": side_effect_free,
+        "retry_scheduled": retry_scheduled,
+        "fallback_route": fallback_route,
+    }
+
+
 def is_session_storage_busy_failure(result: Any) -> bool:
     """True for a locked-store turn failure no tool of the turn ran before.
 

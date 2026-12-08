@@ -105,7 +105,11 @@ def test_a_cut_run_document_names_the_shape_and_the_recovery(tmp_cron_home):
     """The run document must read as a diagnosis, not a bare RuntimeError."""
     from cron.scheduler_diagnostics import format_run_error
 
-    doc = format_run_error(RuntimeError("[WinError 109] The pipe has been ended"))
+    doc = format_run_error(
+        RuntimeError("[WinError 109] The pipe has been ended"),
+        {"model_calls": 0, "tool_calls": 0, "side_effect_free": True,
+         "retry_scheduled": True, "fallback_route": None},
+    )
     assert "## Error" in doc
     assert "## Recovery" in doc
     assert "cut mid-flight" in doc
@@ -119,3 +123,102 @@ def test_a_model_failure_document_keeps_no_recovery_claim(tmp_cron_home):
     doc = format_run_error(RuntimeError("HTTP 404: Unknown model 'antigravity/gemini-4-neon-xhigh'"))
     assert "## Error" in doc
     assert "## Recovery" not in doc
+
+
+# ── the document must report the decision, not the error text ──────────────
+# These four sage lanes run 200-380 messages over 100-200 tool calls, so a cut
+# lands LATE in the turn. There the run is not side-effect free, the ladder
+# declines to repeat it, and a document that still promises "no model call
+# completed, no tool ran" and "scheduled to re-fire" is a lie the operator reads
+# as "a recovery is coming".
+
+def test_a_late_cut_document_does_not_promise_a_refire(tmp_cron_home):
+    """A cut after the turn reached the model: no re-fire is promised."""
+    from cron.scheduler_diagnostics import format_run_error
+
+    doc = format_run_error(
+        RuntimeError("[WinError 109] The pipe has been ended"),
+        {"model_calls": 3, "tool_calls": 2, "side_effect_free": False,
+         "retry_scheduled": False, "fallback_route": None},
+    )
+    assert "## Recovery" in doc
+    assert "NOT re-fired" in doc
+    assert "5/15/30-minute ladder" not in doc
+    assert "no model call completed" not in doc
+    assert "no tool ran" not in doc
+    # The document says what actually happened, so the operator can see why.
+    assert "3 model call(s)" in doc
+    assert "2 tool call(s)" in doc
+
+
+def test_a_late_cut_document_names_the_fallback_route(tmp_cron_home):
+    """The route that was cut is named: the fallback was tried and it failed too."""
+    from cron.scheduler_diagnostics import format_run_error
+
+    doc = format_run_error(
+        RuntimeError("peer closed connection without sending complete message body"),
+        {"model_calls": 12, "tool_calls": 5, "side_effect_free": False,
+         "retry_scheduled": False,
+         "fallback_route": {"provider": "antigravity", "model": "antigravity/gemini-4-neon-medium"}},
+    )
+    assert "antigravity/gemini-4-neon-medium" in doc
+    assert "antigravity" in doc
+
+
+def test_a_cut_without_a_decision_names_only_the_shape(tmp_cron_home):
+    """No decision handed in (an older caller): name the shape, promise nothing."""
+    from cron.scheduler_diagnostics import format_run_error
+
+    doc = format_run_error(RuntimeError("[WinError 109] The pipe has been ended"))
+    assert "## Recovery" in doc
+    assert "cut mid-flight" in doc
+    assert "5/15/30-minute ladder" not in doc
+    assert "no model call completed" not in doc
+
+
+def test_the_recovery_state_reflects_the_ladder_decision(tmp_cron_home):
+    """``stream_cut_recovery_state`` reports the decision the scheduler made."""
+    from cron import unreachable_retry as ur
+
+    job = create_job("nightly report", "every 24h")
+    agent = type("A", (), {"session_api_calls": 0})()
+    cause = ur.flag_transient_retry_failure(
+        job, RuntimeError("[WinError 109] The pipe has been ended"), agent, None)
+    assert cause == ur.MODEL_UNREACHABLE_CAUSE
+    state = ur.stream_cut_recovery_state(
+        job, RuntimeError("[WinError 109] The pipe has been ended"), agent, None, cause)
+    assert state is not None
+    assert state["side_effect_free"] is True
+    assert state["retry_scheduled"] is True
+    assert state["model_calls"] == 0
+    assert state["tool_calls"] == 0
+
+
+def test_the_recovery_state_reflects_a_refused_ladder(tmp_cron_home):
+    """A cut after a tool ran: the state says the ladder declined."""
+    from cron import unreachable_retry as ur
+
+    job = create_job("nightly report", "every 24h")
+    agent = type("A", (), {"session_api_calls": 3})()
+    result = {"failed": True, "tool_calls_attempted": 2}
+    cause = ur.flag_transient_retry_failure(
+        job, RuntimeError("[WinError 109] The pipe has been ended"), agent, result)
+    assert cause is None
+    state = ur.stream_cut_recovery_state(
+        job, RuntimeError("[WinError 109] The pipe has been ended"), agent, result, cause)
+    assert state is not None
+    assert state["side_effect_free"] is False
+    assert state["retry_scheduled"] is False
+    assert state["model_calls"] == 3
+    assert state["tool_calls"] == 2
+
+
+def test_the_recovery_state_is_none_for_a_non_cut(tmp_cron_home):
+    """A model refusal is not a cut: no recovery state at all."""
+    from cron import unreachable_retry as ur
+
+    job = create_job("nightly report", "every 24h")
+    agent = type("A", (), {"session_api_calls": 0})()
+    state = ur.stream_cut_recovery_state(
+        job, RuntimeError("HTTP 401: invalid api key"), agent, None, None)
+    assert state is None
