@@ -367,6 +367,35 @@ def test_an_unknown_decline_reason_still_names_no_re_fire(tmp_cron_home):
     assert "side effect" not in doc
 
 
+def test_a_retry_that_claims_a_side_effect_free_run_is_not_told_otherwise(tmp_cron_home):
+    """A recovery dict that contradicts itself must not produce a false claim."""
+    from cron.scheduler_diagnostics import format_run_error
+
+    # retry_scheduled=True but the run made progress: the document must not claim
+    # "no model call completed, no tool ran".
+    doc = format_run_error(
+        RuntimeError("[WinError 109] The pipe has been ended"),
+        {"model_calls": 3, "tool_calls": 1, "side_effect_free": False,
+         "retry_scheduled": True, "decline_reason": None, "fallback_route": None},
+    )
+    assert "no model call completed" not in doc
+    assert "no tool ran" not in doc
+
+
+def test_an_old_caller_without_the_flag_still_gets_a_truthful_note(tmp_cron_home):
+    """No side_effect_free key: the counts decide, so no phantom tool is claimed."""
+    from cron.scheduler_diagnostics import format_run_error
+
+    doc = format_run_error(
+        RuntimeError("[WinError 109] The pipe has been ended"),
+        {"model_calls": 0, "tool_calls": 0, "retry_scheduled": False,
+         "decline_reason": "ladder_exhausted", "fallback_route": None},
+    )
+    assert "NOT re-fired" in doc
+    assert "side effect" not in doc
+    assert "mid-turn" not in doc
+
+
 def test_the_recovery_state_is_none_for_a_non_cut(tmp_cron_home):
     """A model refusal is not a cut: no recovery state at all."""
     from cron import unreachable_retry as ur

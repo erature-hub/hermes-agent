@@ -60,6 +60,14 @@ def _recovery_note(exc: BaseException, recovery: dict | None = None) -> str:
     model_calls = int(recovery.get("model_calls") or 0)
     tool_calls = int(recovery.get("tool_calls") or 0)
     lines = ["\n## Recovery\n\n", "The provider stream was cut mid-flight."]
+    # Whether the run was side-effect free is a FACT of the run (model calls and
+    # tool calls), not a property of the decision. Trust the recorded flag when
+    # present, else derive it from the counts — an older caller that hands in no
+    # flag must not be told a tool ran when none did.
+    flagged = recovery.get("side_effect_free")
+    side_effect_free = (
+        bool(flagged) if flagged is not None else (model_calls == 0 and tool_calls == 0)
+    )
     if recovery.get("retry_scheduled"):
         facts = []
         if model_calls == 0:
@@ -67,11 +75,20 @@ def _recovery_note(exc: BaseException, recovery: dict | None = None) -> str:
         if tool_calls == 0:
             facts.append("no tool ran")
         detail = f" ({', '.join(facts)})" if facts else ""
-        lines.append(
-            f" The cut happened before the turn produced any assistant output{detail}, so the run"
-            " is scheduled to re-fire on a bounded 5/15/30-minute ladder instead of waiting for"
-            " its next scheduled period."
-        )
+        # A retry is only ever scheduled for a side-effect-free run, so "before the
+        # turn produced any assistant output" is the shape. If the record contradicts
+        # that, do not assert it — say only what is scheduled.
+        if side_effect_free:
+            lines.append(
+                f" The cut happened before the turn produced any assistant output{detail}, so the run"
+                " is scheduled to re-fire on a bounded 5/15/30-minute ladder instead of waiting for"
+                " its next scheduled period."
+            )
+        else:
+            lines.append(
+                " The run is scheduled to re-fire on a bounded 5/15/30-minute ladder"
+                " instead of waiting for its next scheduled period."
+            )
     else:
         progressed = []
         if model_calls:
@@ -87,14 +104,6 @@ def _recovery_note(exc: BaseException, recovery: dict | None = None) -> str:
 
         reason = recovery.get("decline_reason")
         reason_text = DECLINE_REASONS.get(str(reason or ""), DECLINE_REASONS["unknown"])
-        # Whether the run was side-effect free is a FACT of the run (model calls and
-        # tool calls), not a property of the decline reason. Trust the recorded flag
-        # when present, else derive it from the counts — an older caller that hands in
-        # no flag must not be told a tool ran when none did.
-        flagged = recovery.get("side_effect_free")
-        side_effect_free = (
-            bool(flagged) if flagged is not None else (model_calls == 0 and tool_calls == 0)
-        )
         if not side_effect_free:
             headline = (
                 " The cut happened mid-turn"
