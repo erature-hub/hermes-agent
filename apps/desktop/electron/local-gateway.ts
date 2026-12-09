@@ -108,7 +108,7 @@ export async function runGatewayOwnerRestart(
  *  (a service unit pinned to another checkout) is then attached as-is instead of being restarted
  *  on every dial. */
 export function createStaleGatewayRestarter(
-  restart: (ownerProfile: string) => Promise<void>,
+  restart: (ownerProfile: string, endpoint: GatewayEndpoint) => Promise<void>,
   log: (message: string) => void
 ): StaleGatewayRestart {
   // Concurrent dials (primary + a served profile) that see the same stale owner share ONE restart;
@@ -130,7 +130,7 @@ export function createStaleGatewayRestarter(
     }
 
     log(`[gateway] owner runs ${stale.gateway} but this Hermes is ${stale.client}; restarting it`)
-    const entry = { done: false, promise: restart(gatewayOwnerProfile(endpoint)).catch(() => undefined) }
+    const entry = { done: false, promise: restart(gatewayOwnerProfile(endpoint), endpoint).catch(() => undefined) }
     restarts.set(key, entry)
     void entry.promise.then(() => { entry.done = true })
 
@@ -192,23 +192,70 @@ function isRestartWait(payload: Record<string, any>): boolean {
   return payload.state === 'draining' && payload.reason_code === RESTART_WAIT_REASON && Boolean(payload.endpoint)
 }
 
+/** What the owner's own control socket says about the stale owner it was asked to replace. */
+export type StaleOwnerState = 'waiting' | 'gone'
+
+/**
+ * Ask the stale owner, over its OWN control socket, whether it has handed over yet.
+ *
+ * This is a cheap round trip (no spawned client), so it can be asked every second for as long as
+ * the handover takes — an in-band drain waits for the live work it holds, and a live cron fire
+ * can hold it for minutes. Polling the ensure client every second through that wait would spawn
+ * a client per second, which is the amplifier this card exists to remove.
+ *
+ * 'waiting' means the old owner still holds the slot: it is draining the work it has, and the
+ * handover has not happened yet. 'gone' means the old owner no longer answers, or a DIFFERENT
+ * instance answers now (the replacement took the socket) — either way there is something to ask
+ * the ensure client.
+ */
+export async function probeStaleOwner(endpoint: GatewayEndpoint, staleInstance: string): Promise<StaleOwnerState> {
+  const answer = await queryGatewayControl(endpoint, 'identify', {}, 1000)
+
+  if (!answer || typeof answer !== 'object') { return 'gone' }
+
+  const payload = answer as { instance_id?: unknown }
+  const instanceId = typeof payload.instance_id === 'string' ? payload.instance_id : ''
+
+  if (instanceId && instanceId !== staleInstance) { return 'gone' }
+
+  return 'waiting'
+}
+
 /** Re-ensure while a stale-owner restart runs, without waiting for it to finish (#139041): the first
  *  answer that is no longer the stale owner wins — its restart wait (attach to answer a parked
- *  prompt), or a replacement. Once the restart client exits, whatever answers next is final. */
+ *  prompt), or a replacement. Once the restart client exits, whatever answers next is final.
+ *
+ *  While the restart is still pending, the owner's own control socket says whether it has handed
+ *  over — a cheap round trip. The ensure client is spawned only once there is something to ask
+ *  it, so a long in-band drain costs one client, not one per second. */
 async function reensureDuringRestart(
   run: () => Promise<{ code: number; stdout: string; stderr?: string }>,
   done: Promise<void>,
-  staleInstance: string
+  staleEndpoint: GatewayEndpoint,
+  probe?: (endpoint: GatewayEndpoint) => Promise<StaleOwnerState>
 ): Promise<{ result: { code: number; stdout: string; stderr?: string }; payload: Record<string, any> }> {
   let finished = false
   void done.then(() => { finished = true })
 
   for (;;) {
     const last = finished
+
+    if (!last && probe) {
+      const state = await probe(staleEndpoint)
+
+      if (state === 'waiting') {
+        // The old owner still holds the slot: it is draining the work it has. Wait for the
+        // handover on its own socket instead of spawning an ensure client every second.
+        await Promise.race([done, new Promise(resolve => { setTimeout(resolve, STALE_RESTART_POLL_MS) })])
+
+        continue
+      }
+    }
+
     const result = await run()
     const payload = parseGatewayEnsureOutput(result)
     const restartWait = isRestartWait(payload)
-    const replaced = payload.state === 'ready' && payload.endpoint?.instance_id !== staleInstance
+    const replaced = payload.state === 'ready' && payload.endpoint?.instance_id !== staleEndpoint.instance_id
 
     if (last || restartWait || replaced) {return { result, payload }}
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -220,7 +267,8 @@ async function reensureDuringRestart(
 export async function ensureLocalGateway(
   run: () => Promise<{ code: number; stdout: string; stderr?: string }>,
   beforeEnsure?: () => Promise<void>,
-  restartStale?: StaleGatewayRestart
+  restartStale?: StaleGatewayRestart,
+  probeStale?: (endpoint: GatewayEndpoint) => Promise<StaleOwnerState>
 ) {
   await beforeEnsure?.()
   let result = await run()
@@ -232,7 +280,11 @@ export async function ensureLocalGateway(
   const restart = stale ? await restartStale!(payload.endpoint, stale) : null
 
   if (restart) {
-    ({ result, payload } = await reensureDuringRestart(run, restart.done, payload.endpoint.instance_id))
+    // The owner's OWN control socket says whether it has handed over, and that is a cheap
+    // round trip. An in-band drain waits for the live work it holds (a cron fire can hold it
+    // for minutes), so asking the ensure client every second through that wait would spawn a
+    // client per second — the amplifier this path exists to remove.
+    ({ result, payload } = await reensureDuringRestart(run, restart.done, payload.endpoint, probeStale))
   }
 
   // A graceful restart's after-turn wait still owns its turns (#139041): attach to it so a turn parked
@@ -271,10 +323,107 @@ export function isStaleLocalGatewayError(error: unknown): boolean {
   return message.startsWith('Gateway ticket') || STALE_CONTROL_ERRORS.has(message)
 }
 
+/** One recovery per owner slot.
+ *
+ * A dead owner is seen by every request in flight at once, and each of them dropped the cached
+ * descriptor and re-ensured on its own. Uncoalesced, every drop cleared the promise the
+ * previous re-ensure had just installed, so N requests raced N `gateway ensure` clients — each
+ * free to conclude the owner was gone and start a gateway of its own over the same home.
+ *
+ * The gate recovers a slot once per stale owner: the first report drops the cached descriptor
+ * and re-ensures, and every later report of the SAME stale owner joins that recovery instead of
+ * starting one of its own. A report of a DIFFERENT owner is a new recovery. */
+export interface RecoveryGate {
+  /** Recover `slot` once per stale owner (`episode`). */
+  recover(slot: string, episode: string, recover: () => Promise<void>): Promise<void>
+}
+
+// A slot sees a handful of owner lifetimes; the bound keeps the memory flat over a long
+// Desktop session without ever dropping the CURRENT owner's entry.
+const RECOVERED_EPISODES_PER_SLOT = 32
+
+export function createRecoveryGate(): RecoveryGate {
+  // The flight in flight over each slot (at most one), and the owners already recovered for it.
+  const inFlight = new Map<string, { episode: string; promise: Promise<void> }>()
+  const recovered = new Map<string, Set<string>>()
+
+  return {
+    async recover(slot: string, episode: string, recover: () => Promise<void>): Promise<void> {
+      const current = inFlight.get(slot)
+
+      if (current) {
+        // ONE recovery per slot at a time. The flight in flight re-resolves this slot (it drops
+        // the cached descriptor and re-ensures), so a report of ANY stale owner joins it: two
+        // flights over one cached entry race each other, and each spawns its own client. The
+        // joining caller then reads the descriptor the flight installed.
+        //
+        // The flight's failure is the joiner's failure too: a slot whose recovery failed has
+        // no fresh descriptor, and letting every joiner re-ensure on its own would be the very
+        // N-client race this gate exists to remove.
+        await current.promise
+
+        return
+      }
+
+      // This owner was already replaced for this slot: recovering again would drop the
+      // descriptor that recovery installed, and that is what turned N requests into N clients.
+      if (recovered.get(slot)?.has(episode)) { return }
+
+      const promise = (async () => { await recover() })()
+
+      inFlight.set(slot, { episode, promise })
+
+      try {
+        await promise
+      } catch (error) {
+        // A failed recovery releases the slot: the next report retries instead of joining a
+        // dead flight.
+        if (inFlight.get(slot)?.promise === promise) { inFlight.delete(slot) }
+        throw error
+      }
+
+      if (inFlight.get(slot)?.promise === promise) { inFlight.delete(slot) }
+
+      rememberRecovered(recovered, slot, episode)
+    }
+  }
+}
+
+function rememberRecovered(recovered: Map<string, Set<string>>, slot: string, episode: string): void {
+  const done = recovered.get(slot) ?? new Set<string>()
+
+  done.add(episode)
+
+  while (done.size > RECOVERED_EPISODES_PER_SLOT) {
+    const oldest = done.values().next().value
+
+    if (oldest === undefined) { break }
+    done.delete(oldest)
+  }
+
+  recovered.set(slot, done)
+}
+
+/** The Desktop's recovery gate: one stale-owner replacement per slot, not one per request. */
+export const staleRecovery = createRecoveryGate()
+
+/** The owner a failed dial was talking to: the instance that went away. Two reports of the
+ *  same dead owner share one recovery; a later owner is a later recovery. */
+export function staleOwnerEpisode(endpoint: unknown): string {
+  const instanceId = (endpoint as { gatewayEndpoint?: { instance_id?: unknown } })?.gatewayEndpoint?.instance_id
+
+  return typeof instanceId === 'string' && instanceId ? instanceId : 'unidentified-owner'
+}
+
 export async function redialLocalGateway<TEndpoint, TResult>(deps: {
   ensure: () => Promise<TEndpoint>
   forget: () => Promise<void> | void
   use: (endpoint: TEndpoint) => Promise<TResult>
+  /** The cached-descriptor slot this dial belongs to. Concurrent stale failures on one slot
+   *  share ONE recovery; without it each of them re-ensures on its own. */
+  slot?: string
+  /** The gate that serializes recoveries. Defaults to the Desktop's shared one. */
+  recovery?: RecoveryGate
 }): Promise<TResult> {
   const first = await deps.ensure()
 
@@ -282,7 +431,17 @@ export async function redialLocalGateway<TEndpoint, TResult>(deps: {
     return await deps.use(first)
   } catch (error) {
     if (!isStaleLocalGatewayError(error)) {throw error}
-    await deps.forget()
+
+    if (deps.slot) {
+      await (deps.recovery ?? staleRecovery).recover(deps.slot, staleOwnerEpisode(first), async () => {
+        await deps.forget()
+        // The re-ensure inside the flight installs the fresh owner; the callers below reuse it
+        // (the connection promise and the pool entry are cached), so this is the ONE client.
+        await deps.ensure()
+      })
+    } else {
+      await deps.forget()
+    }
 
     return deps.use(await deps.ensure())
   }
@@ -298,12 +457,15 @@ export function localGatewayDial<T extends { baseUrl: string; gatewayEndpoint?: 
   prepare: (baseUrl: string, ticket: string) => string
   profile: string
   purpose?: 'interactive' | 'native-http'
+  /** The cached-descriptor slot this dial belongs to (see `localGatewayRecoverySlot`). */
+  slot?: string
 }): Promise<string> {
   const { mint = mintLocalGatewayTicket, purpose = 'interactive' } = opts
 
   return redialLocalGateway({
     ensure: opts.ensure,
     forget: opts.forget,
+    slot: opts.slot,
     // A shared-primary descriptor answers for a sibling profile too: the ticket must name
     // THAT profile's home or its sessions are another owner's.
     use: async current => {
@@ -621,6 +783,171 @@ async function resolveControlSocket(home: string): Promise<string> {
  *  other ticket (and every other client's) stays bound to the one profile it names. */
 export function ticketScope(purpose: GatewayTicketPurpose): { scope?: 'host' } {
   return purpose === 'interactive' ? { scope: 'host' } : {}
+}
+
+/** The installed runtime's own control client: the ONE reviewed private transport (the Windows
+ *  named pipe, and a POSIX socket only the runtime's own client will open). */
+type GatewayControlClient = (endpoint: GatewayEndpoint, verb: string, params: Record<string, unknown>, timeoutSeconds: number) => Promise<unknown>
+
+let pythonControlClient: GatewayControlClient | undefined
+
+export function configurePythonGatewayControlClient(client: GatewayControlClient) {
+  pythonControlClient = client
+}
+
+/**
+ * Ask a live owner one control VERB on its own control socket.
+ *
+ * This is the Desktop's in-band drain: the owner answers on the socket it already serves, so the
+ * Desktop can ask it to stop admitting work and finish what it holds instead of killing the
+ * process. A verb the owner does not know (an older runtime) answers `unknown verb` and the
+ * caller falls back to whatever it would have done otherwise — the ask never hard-fails a
+ * working owner.
+ *
+ * Null means "no owner answered": the socket is gone, the owner is wedged, or the verb is
+ * unknown. The caller decides what to do then.
+ *
+ * The timeout is in MILLISECONDS here (the unit the Desktop uses everywhere); the transport
+ * takes SECONDS, so it is converted once, here.
+ */
+export async function queryGatewayControl(
+  endpoint: GatewayEndpoint,
+  verb: string,
+  params: Record<string, unknown> = {},
+  timeoutMs = 5000
+): Promise<unknown | null> {
+  if (!pythonControlClient) {return null}
+
+  try {
+    return await pythonControlClient(endpoint, verb, params, timeoutMs / 1000)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Ask a live owner to drain in band: stop admitting new work, finish what it holds, and hand
+ * over. The owner's own restart-when-idle path does this — it never interrupts live work, so a
+ * cron fire running under it completes and its reviews are posted.
+ *
+ * Three outcomes, and the caller must treat them differently:
+ *
+ * - `accepted`: the owner took the drain. It will finish its work and exit by itself; the caller
+ *   waits for the successor and must NOT restart it — killing it would undo the drain.
+ * - `stopping`: the owner says it is already on its way out (an operator's stop, or a loop too
+ *   wedged to schedule the drain). It is leaving either way, so the caller waits for it and does
+ *   NOT kill it: a kill here is exactly the orphaning this is meant to prevent.
+ * - `unanswered`: no owner took the request — the socket is gone, the owner is wedged, or the
+ *   runtime is too old to know the verb. The caller falls back to whatever it would have done.
+ */
+export type InBandDrainOutcome = 'accepted' | 'stopping' | 'unanswered'
+
+export async function requestGatewayInBandDrain(endpoint: GatewayEndpoint, timeoutMs = 5000): Promise<InBandDrainOutcome> {
+  const answer = await queryGatewayControl(endpoint, 'pause-for-update', {}, timeoutMs)
+
+  if (!answer || typeof answer !== 'object') {return 'unanswered'}
+
+  const ack = answer as { pausing?: boolean; already_stopping?: boolean }
+
+  // `pausing` is the owner's answer: it took the drain and will finish what it holds before
+  // it hands over. `already_stopping` is its exact complement, and the owner sets it exactly
+  // when its stop has already begun or it is draining — so it really does mean "this owner is
+  // already on its way out", not "it refused".
+  if (ack.pausing === true) {return 'accepted'}
+
+  if (ack.already_stopping === true) {return 'stopping'}
+
+  return 'unanswered'
+}
+
+/**
+ * Wait until the owner that answered `endpoint` is gone (a different instance answers, or its
+ * control socket does not answer at all).
+ *
+ * The owner drains in its own time — it finishes the cron fire it holds — so this can take as
+ * long as that work takes. Bounded so a wedged owner cannot hang the caller forever.
+ */
+export async function waitForGatewayOwnerExit(
+  endpoint: GatewayEndpoint,
+  { timeoutMs = 600_000, pollMs = 1000 }: { timeoutMs?: number; pollMs?: number } = {}
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+
+  while (Date.now() < deadline) {
+    const answer = await queryGatewayControl(endpoint, 'identify', {}, 5000)
+
+    // No answer: the owner answered the drain ask a moment ago and has stopped answering
+    // since, so it has left. (This wait is only reached after an ACCEPTED drain.)
+    if (!answer || typeof answer !== 'object') {return true}
+
+    const instanceId = (answer as { instance_id?: unknown }).instance_id
+
+    if (typeof instanceId === 'string' && instanceId && instanceId !== endpoint.instance_id) {return true}
+
+    await new Promise(resolve => setTimeout(resolve, pollMs))
+  }
+
+  return false
+}
+
+/**
+ * Replace a code-stale owner: ask it to DRAIN IN BAND first, and only restart it the hard way
+ * when it does not answer at all.
+ *
+ * The hard way is `hermes gateway restart`, which on Windows is stop() + start() and escalates to
+ * `taskkill /PID /T /F` when the drain grace expires — it kills a live cron fire mid-flight and
+ * orphans it. The in-band ask is the owner's own restart-when-idle path: it finishes the work it
+ * holds (the fire completes and its reviews are posted), then hands over by itself.
+ *
+ * So: an owner that answers is drained, never killed. An owner that does not answer (a wedged
+ * one, whose control socket is silent) cannot be asked anything, and a hard restart is the only
+ * thing left — the last resort, not the first.
+ *
+ * An owner that took the drain is NEVER hard-restarted afterwards: it is draining by agreement,
+ * and killing it would undo the drain the caller just asked for. An owner that says it is
+ * already stopping is never hard-restarted either: it is leaving by itself, and a kill there is
+ * the orphaning this exists to prevent.
+ */
+export async function restartOwnerInBandFirst(deps: {
+  endpoint?: GatewayEndpoint
+  drain: (endpoint: GatewayEndpoint) => Promise<InBandDrainOutcome>
+  waitForExit: (endpoint: GatewayEndpoint) => Promise<boolean>
+  hardRestart: () => Promise<void>
+  log: (message: string) => void
+}): Promise<void> {
+  const { endpoint } = deps
+
+  if (endpoint) {
+    const outcome = await deps.drain(endpoint)
+
+    if (outcome === 'accepted') {
+      deps.log('[gateway] asked the stale owner to drain in band; waiting for it to hand over')
+
+      const gone = await deps.waitForExit(endpoint)
+
+      deps.log(gone
+        ? '[gateway] the stale owner drained and exited in band; its successor answers the re-ensure'
+        : '[gateway] the stale owner accepted the drain but has not exited yet; it is left to hand over')
+
+      return
+    }
+
+    if (outcome === 'stopping') {
+      deps.log('[gateway] the stale owner is already stopping; waiting for it to hand over')
+
+      const gone = await deps.waitForExit(endpoint)
+
+      deps.log(gone
+        ? '[gateway] the stale owner stopped; its successor answers the re-ensure'
+        : '[gateway] the stale owner is still stopping; it is left to hand over')
+
+      return
+    }
+
+    deps.log('[gateway] the stale owner did not answer an in-band drain; restarting it the hard way')
+  }
+
+  await deps.hardRestart()
 }
 
 export async function mintLocalGatewayTicket(endpoint: GatewayEndpoint, purpose: GatewayTicketPurpose = 'interactive'): Promise<string> {

@@ -76,6 +76,10 @@ export function createPluginWsUrlHandler(deps: {
   ensureRegistryBackend: (connectionId: unknown, profile: unknown) => Promise<ResolvedBackend>
   forgetLocalGatewayDescriptor: (profile: unknown) => Promise<void> | void
   forgetRegistryLocalGatewayDescriptor: (connectionId: unknown, profile: unknown) => Promise<void> | void
+  /** The cached-descriptor slot each dial belongs to, so concurrent stale failures on ONE cached
+   *  entry share a single re-ensure instead of racing one client each. Optional: without it each
+   *  dial recovers on its own (the pre-coalescing behaviour). */
+  recoverySlot?: (connectionId: unknown, profile: unknown) => string
   launchHome: string
   mint?: typeof mintLocalGatewayTicket
   prepare: (origin: string, path: string, ticket: string, webContentsId: number) => string
@@ -97,7 +101,8 @@ export function createPluginWsUrlHandler(deps: {
         mint: deps.mint,
         prepare: (baseUrl, ticket) => deps.prepare(baseUrl, path, ticket, webContentsId),
         profile: typeof profile === 'string' ? profile : '',
-        purpose: 'native-http'
+        purpose: 'native-http',
+        slot: deps.recoverySlot?.(connectionId, profile)
       })
     } catch (error) {
       if (isMintPermissionRefusal(error)) {return { refused: 'permission' }}

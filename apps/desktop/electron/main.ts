@@ -2,11 +2,13 @@ import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
 import type { GatewayEndpoint } from './local-gateway'
-import { configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, gatewayOwnerProfile, localGatewayDial, nativeGatewayHttpHeaders, redialLocalGateway, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
-import { closeGatewayTicketBridges, createGatewayTicketResolver } from './local-gateway-python'
+import { configurePythonGatewayControlClient, configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, gatewayOwnerProfile, localGatewayDial, nativeGatewayHttpHeaders, probeStaleOwner, redialLocalGateway, requestGatewayInBandDrain, restartOwnerInBandFirst, runGatewayEnsure, runGatewayOwnerRestart, waitForGatewayOwnerExit } from './local-gateway'
+import { closeGatewayTicketBridges, createGatewayControlResolver, createGatewayTicketResolver } from './local-gateway-python'
 import { createPluginWsUrlHandler } from './plugin-ws-url'
 const localGatewayDials = createLocalGatewayDials()
 configurePythonGatewayTicketClient(createGatewayTicketResolver(
+  async () => ensureRuntime(await resolveHermesBackend([]), () => undefined), resolveHermesCwd))
+configurePythonGatewayControlClient(createGatewayControlResolver(
   async () => ensureRuntime(await resolveHermesBackend([]), () => undefined), resolveHermesCwd))
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -7464,7 +7466,8 @@ async function freshGatewayWsUrl(profile, webContentsId) {
 
   if (connection.gatewayEndpoint) {
     return localGatewayDial({ ensure: () => ensureBackend(profile), forget: () => forgetLocalGatewayDescriptor(profile), launchHome: HERMES_HOME,
-      prepare: (baseUrl, ticket) => localGatewayDials.prepare(baseUrl, ticket, webContentsId), profile: String(profile ?? '') })
+      prepare: (baseUrl, ticket) => localGatewayDials.prepare(baseUrl, ticket, webContentsId), profile: String(profile ?? ''),
+      slot: localGatewayRecoverySlot(profile) })
   }
 
   if (connection.authMode === 'oauth') {
@@ -9978,6 +9981,34 @@ function profileRouteOptions(
   })
 }
 
+// The cached descriptor a local dial reads, as ONE recovery slot.
+//
+// The slot names the CACHED ENTRY, not the profile that asked for it: the primary route keeps
+// ONE cached connection shared by every profile routed to it, and a pooled route keeps one
+// entry per pool key. Two failures that would drop the same cached entry share ONE recovery (and
+// therefore one `gateway ensure` client); two that would drop different entries never share one.
+function localGatewayRecoverySlot(profile: unknown, request?: { method?: string; path?: string }): string {
+  const key = profile && String(profile).trim() ? String(profile).trim() : primaryProfileKey()
+  const route = resolveProfileBackendRoute(key, profileRouteOptions(key, request))
+
+  return route.backend === 'primary' ? 'primary' : `pool:${key}`
+}
+
+// The registry twin: a delegated local route drops the SAME cached entry the v1 route drops (one
+// slot with it), and a force-local child owns the composite pool key the registry pools it under.
+function registryGatewayRecoverySlot(connectionId: unknown, profile: unknown): string {
+  const profileKey = String(profile ?? '').trim() || 'default'
+
+  const localRoute = resolveRegistryLocalRoute(profileKey, {
+    globalRemote: globalRemoteActive(),
+    profileRemoteOverride: Boolean(profileHasRemoteOverride(profileKey))
+  })
+
+  if (localRoute.delegate) { return localGatewayRecoverySlot(profile) }
+
+  return `pool:${localRoute.poolKey}`
+}
+
 // Resolve a backend connection for the given profile, per the routing table in
 // resolveProfileBackendRoute(). An empty / unknown profile resolves to the
 // primary, so legacy callers are unchanged.
@@ -10980,7 +11011,10 @@ async function dialPoolBackend(profile, entry, opts: { forceLocal?: boolean; poo
     // Update waits yield: retirement or profile deletion may win in that gap.
     assertPoolEntryStillOwned(poolKey, entry)
     assertLocalProfileCanStart(profile, profileDeletionGate, key => directoryExists(path.join(HERMES_HOME, 'profiles', key)))
-  }, restartStaleLocalGateway)
+  }, restartStaleLocalGateway,
+  // The stale owner's OWN control socket says when it has handed over, so the drain wait
+  // costs a round trip instead of an ensure client per second.
+  staleEndpoint => probeStaleOwner(staleEndpoint, staleEndpoint.instance_id))
 
   assertPoolEntryStillOwned(poolKey, entry)
   getFirstRunSetupGate().markLocalGatewayReady()
@@ -10996,17 +11030,30 @@ const GATEWAY_RESTART_CLIENT_TIMEOUT_MS = 120_000
 // `gateway ensure` resolver, spawn helper and quoting, against the profile owning the process, with
 // `--detach` (runGatewayOwnerRestart). A non-zero exit is logged, not thrown: the re-ensure reports
 // what answers.
-async function restartLocalGatewayOwner(ownerProfile: string): Promise<void> {
-  const preflightOnce = { ran: false }
+//
+// A code-stale owner is asked to DRAIN IN BAND first: the owner's own restart-when-idle path
+// finishes the work it holds (a live cron fire posts its reviews) and hands over by itself. The
+// CLI restart is the fallback for an owner that does not answer at all — a hard restart of a
+// wedged owner is the only thing left, and it is the last resort, not the first.
+async function restartLocalGatewayOwner(ownerProfile: string, endpoint?: GatewayEndpoint): Promise<void> {
+  await restartOwnerInBandFirst({
+    endpoint,
+    drain: requestGatewayInBandDrain,
+    waitForExit: waitForGatewayOwnerExit,
+    hardRestart: async () => {
+      const preflightOnce = { ran: false }
 
-  const result = await runGatewayOwnerRestart(async args => {
-    const backend = await ensureRuntime(await resolveHermesBackend(args), () => undefined)
+      const result = await runGatewayOwnerRestart(async args => {
+        const backend = await ensureRuntime(await resolveHermesBackend(args), () => undefined)
 
-    return preflightGateway.run(backend, ownerProfile, { once: preflightOnce, ensureOptions: { timeoutMs: GATEWAY_RESTART_CLIENT_TIMEOUT_MS, label: 'hermes gateway restart' } })
-  }, ownerProfile)
+        return preflightGateway.run(backend, ownerProfile, { once: preflightOnce, ensureOptions: { timeoutMs: GATEWAY_RESTART_CLIENT_TIMEOUT_MS, label: 'hermes gateway restart' } })
+      }, ownerProfile)
 
-  const reason = `${result.stdout}\n${result.stderr}`.trim().split(/\r?\n/).filter(Boolean).pop()
-  rememberLog(`[gateway] hermes --profile ${ownerProfile} gateway restart exited ${result.code}${reason ? `: ${reason}` : ''}`)
+      const reason = `${result.stdout}\n${result.stderr}`.trim().split(/\r?\n/).filter(Boolean).pop()
+      rememberLog(`[gateway] hermes --profile ${ownerProfile} gateway restart exited ${result.code}${reason ? `: ${reason}` : ''}`)
+    },
+    log: rememberLog
+  })
 }
 
 // A ready gateway whose boot commit differs from this Hermes (it outlived `hermes update`) is
@@ -11426,7 +11473,11 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false) {
         onAfter: async () => { localBackendLifecycle.assertCanStart(); backendConnectionState.assertCurrentAttempt(connectionAttempt); await advanceBootProgress('backend.starting', 'Starting Hermes gateway...', 55) }
       }),
       undefined,
-      restartStaleLocalGateway
+      restartStaleLocalGateway,
+      // The stale owner's OWN control socket says when it has handed over. An in-band drain
+      // waits for the live work it holds, and asking the ensure client every second through
+      // that wait would spawn a client per second.
+      staleEndpoint => probeStaleOwner(staleEndpoint, staleEndpoint.instance_id)
     )
 
     backendConnectionState.assertCurrentAttempt(connectionAttempt)
@@ -14492,6 +14543,7 @@ ipcMain.handle('hermes:gateway:ws-url-for', async (_event, payload) => {
     if (connection.gatewayEndpoint) {
       return localGatewayDial({ ensure: () => ensureRegistryBackend(payload?.connectionId, payload?.profile), launchHome: HERMES_HOME,
         forget: () => forgetRegistryLocalGatewayDescriptor(payload?.connectionId, payload?.profile), profile: String(payload?.profile ?? ''),
+        slot: registryGatewayRecoverySlot(payload?.connectionId, payload?.profile),
         prepare: (baseUrl, ticket) => localGatewayDials.prepare(baseUrl, ticket, _event.sender.id) })
     }
 
@@ -14500,7 +14552,10 @@ ipcMain.handle('hermes:gateway:ws-url-for', async (_event, payload) => {
 })
 
 const pluginWsUrl = createPluginWsUrlHandler({ ensureBackend, ensureRegistryBackend, forgetLocalGatewayDescriptor,
-  forgetRegistryLocalGatewayDescriptor, launchHome: HERMES_HOME, prepare: localGatewayDials.preparePlugin })
+  forgetRegistryLocalGatewayDescriptor, launchHome: HERMES_HOME, prepare: localGatewayDials.preparePlugin,
+  recoverySlot: (connectionId, profile) => connectionId
+    ? registryGatewayRecoverySlot(connectionId, profile)
+    : localGatewayRecoverySlot(profile) })
 
 ipcMain.handle('hermes:plugin:ws-url', (event, payload) => pluginWsUrl(payload ?? {}, event.sender.id))
 
@@ -15459,7 +15514,8 @@ async function dispatchRegistryApiRequest(
     fetch: (current, currentPath) => fetchJsonForBackend(current, currentPath, { method: request?.method, body: request?.body,
       upload: request?.upload, timeoutMs: resolveTimeoutMs(request?.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS) }),
     forget: () => forgetRegistryLocalGatewayDescriptor(registryConnectionId, routeProfile),
-    pathFor: current => pathForRegistryBackendRequest(request.path, requestProfile, current, request?.method || 'GET')
+    pathFor: current => pathForRegistryBackendRequest(request.path, requestProfile, current, request?.method || 'GET'),
+    slot: registryGatewayRecoverySlot(registryConnectionId, routeProfile)
   })
 
   desktopProfilePreferences.afterProfileRequest(registryConnectionId, request, response, connection.mode)
@@ -15586,7 +15642,8 @@ async function forwardHermesApiRequest(request, registryConnectionId) {
       ? await redialLocalGateway({
           ensure: () => ensureBackend(routeProfile, ensureOpts),
           forget: () => forgetLocalGatewayDescriptor(routeProfile, ensureOpts.request),
-          use: send
+          use: send,
+          slot: localGatewayRecoverySlot(routeProfile, ensureOpts.request)
         })
       : await send(connection)
   } catch (error) {

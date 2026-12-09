@@ -1,4 +1,4 @@
-import { isStaleLocalGatewayError } from './local-gateway'
+import { isStaleLocalGatewayError, type RecoveryGate, staleOwnerEpisode, staleRecovery } from './local-gateway'
 
 /** One registry REST send: the descriptor that answered, the path scoped to it, and the reply. */
 export interface RegistryApiSend<TDescriptor, TResponse> {
@@ -13,12 +13,17 @@ export interface RegistryApiSend<TDescriptor, TResponse> {
  * request is sent. Forget it and re-ensure once, as the v1 route and the registry WS dial do. A second
  * failure is a real error. A remote descriptor mints no local ticket, so it is sent exactly once, and a
  * request the server may have received is never retried.
+ *
+ * The slot is the CACHED ENTRY the failure drops: concurrent failures that would drop the same entry
+ * share ONE re-ensure (one `gateway ensure` client) instead of racing one each.
  */
 export async function sendRegistryApiRequest<TDescriptor extends { gatewayEndpoint?: unknown }, TResponse>(deps: {
   ensure: () => Promise<TDescriptor>
   fetch: (connection: TDescriptor, requestPath: string) => Promise<TResponse>
   forget: () => Promise<void> | void
   pathFor: (connection: TDescriptor) => string
+  slot?: string
+  recovery?: RecoveryGate
 }): Promise<RegistryApiSend<TDescriptor, TResponse>> {
   const send = async (connection: TDescriptor): Promise<RegistryApiSend<TDescriptor, TResponse>> => {
     const requestPath = deps.pathFor(connection)
@@ -35,7 +40,14 @@ export async function sendRegistryApiRequest<TDescriptor extends { gatewayEndpoi
       throw error
     }
 
-    await deps.forget()
+    if (deps.slot) {
+      await (deps.recovery ?? staleRecovery).recover(deps.slot, staleOwnerEpisode(first), async () => {
+        await deps.forget()
+        await deps.ensure()
+      })
+    } else {
+      await deps.forget()
+    }
 
     return send(await deps.ensure())
   }

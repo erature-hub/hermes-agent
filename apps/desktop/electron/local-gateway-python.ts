@@ -15,6 +15,10 @@ interface TicketEndpoint {
 
 // Reuse the runtime's bounded control client: POSIX home/ACL/socket checks and
 // Windows pipe server PID/SID validation have one canonical implementation.
+//
+// Two request kinds share the bridge: a ticket mint (purpose) and a control VERB
+// (verb/params). The verb rides the SAME private, same-user channel as the mint, so the
+// Desktop can ask a live owner to drain in band without a second, weaker transport.
 const TICKET_SCRIPT = `
 import json, os, sys
 from contextlib import redirect_stdout
@@ -38,13 +42,28 @@ while True:
                 raise ValueError('invalid ticket endpoint')
             if os.name != 'nt':
                 _private_node(home, kind='directory', home=True)
-            ticket = _session_ticket(home, endpoint, purpose=request['purpose'],
-                                     scope='host' if request['purpose'] == 'interactive' else None)
-        reply = {'id': request['id'], 'ticket': ticket}
+            if request.get('verb'):
+                # A control verb on the owner's own socket: the same private channel the
+                # ticket mint uses, so the ask is authenticated exactly like the mint.
+                from hermes_cli.gateway_client import private_control_query
+                from hermes_cli.gateway_runtime import control_home_for
+                verb_line = json.dumps({'protocol': 1, 'id': 1, 'verb': request['verb'],
+                                        'params': request.get('params') or {}}).encode('utf-8') + b'\\n'
+                answer = private_control_query(control_home_for(home, endpoint), verb_line,
+                                               timeout=float(request.get('timeout', 5)))
+                parsed = json.loads(answer.decode('utf-8').split('\\n', 1)[0]) if answer else None
+                # The verb's RESULT, or None: an unknown verb, a refusal and a dead socket all
+                # answer "no owner took it", which is what the caller falls back on.
+                ok = isinstance(parsed, dict) and parsed.get('ok') is True
+                reply = {'id': request['id'], 'control': parsed.get('result') if ok else None}
+            else:
+                ticket = _session_ticket(home, endpoint, purpose=request['purpose'],
+                                         scope='host' if request['purpose'] == 'interactive' else None)
+                reply = {'id': request['id'], 'ticket': ticket}
     except DiscoveryError as exc:
         reply = {'id': request['id'], 'error': exc.reason}
     except Exception:
-        reply = {'id': request['id'], 'error': 'ticket_failed'}
+        reply = {'id': request['id'], 'error': 'control_failed' if request.get('verb') else 'ticket_failed'}
     print(json.dumps(reply), flush=True)
 `
 
@@ -52,6 +71,8 @@ interface PendingTicket {
   resolve: (ticket: string) => void
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout>
+  /** A control-verb reply carries a payload, not a ticket string. */
+  verb?: boolean
 }
 
 const bridges = new Map<string, TicketBridge>()
@@ -79,22 +100,31 @@ class TicketBridge {
   }
 
   request(endpoint: TicketEndpoint, purpose: GatewayTicketPurpose): Promise<string> {
+    return this.send(endpoint, { purpose }) as Promise<string>
+  }
+
+  /** Ask the owner a control VERB over the same private channel the ticket mint uses. */
+  control(endpoint: TicketEndpoint, verb: string, params: Record<string, unknown> = {}, timeout = 5): Promise<unknown> {
+    return this.send(endpoint, { verb, params, timeout }, true) as Promise<unknown>
+  }
+
+  private send(endpoint: TicketEndpoint, payload: Record<string, unknown>, verb = false): Promise<unknown> {
     clearTimeout(this.idleTimer)
 
     return new Promise((resolve, reject) => {
       if (this.closed) { reject(new Error('Gateway ticket bootstrap failed'));
 
- return }
+return }
 
       const id = ++this.sequence
-      const request = JSON.stringify({ id, endpoint, purpose }) + '\n'
+      const request = JSON.stringify({ id, endpoint, ...payload }) + '\n'
 
       if (Buffer.byteLength(request) > 65536) { reject(new Error('Gateway ticket request too large'));
 
- return }
+return }
 
       const timer = setTimeout(() => this.dispose(), 10_000)
-      this.pending.set(id, { resolve, reject, timer })
+      this.pending.set(id, { resolve: resolve as (ticket: string) => void, reject, timer, verb })
       // Private stdin carries identity as data. EOF also retires the helper if Desktop exits.
       this.child.stdin.write(request)
     })
@@ -123,6 +153,14 @@ class TicketBridge {
 
         this.pending.delete(reply.id)
         clearTimeout(waiter.timer)
+
+        if (waiter.verb) {
+          // A verb answers with a payload; an error answer means the owner did not take it.
+          if (reply.control && typeof reply.control === 'object') { waiter.resolve(reply.control as unknown as string) }
+          else { waiter.reject(Object.assign(new Error('Gateway control verb failed'), typeof reply.error === 'string' ? { reason: reply.error } : {})) }
+
+          return
+        }
 
         if (typeof reply.ticket === 'string' && reply.ticket) { waiter.resolve(reply.ticket) }
         else { waiter.reject(Object.assign(new Error('Gateway ticket bootstrap failed'),
@@ -270,12 +308,8 @@ export function createGatewayTicketResolver(resolveBackend: () => Promise<Resolv
   }
 }
 
-export function mintGatewayTicketWithPython(
-  backend: { command: string; env?: NodeJS.ProcessEnv },
-  cwd: string,
-  endpoint: TicketEndpoint,
-  purpose: GatewayTicketPurpose
-): Promise<string> {
+/** The bridge for a runtime/cwd/home: one private helper per identity, reused by every ask. */
+function bridgeFor(backend: { command: string; env?: NodeJS.ProcessEnv }, cwd: string, endpoint: TicketEndpoint): TicketBridge {
   const env = { ...process.env, ...backend.env, HERMES_HOME: endpoint.profile_id,
     PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
 
@@ -287,5 +321,53 @@ export function mintGatewayTicketWithPython(
     bridges.set(key, bridge)
   }
 
-  return bridge.request(endpoint, purpose)
+  return bridge
+}
+
+export function mintGatewayTicketWithPython(
+  backend: { command: string; env?: NodeJS.ProcessEnv },
+  cwd: string,
+  endpoint: TicketEndpoint,
+  purpose: GatewayTicketPurpose
+): Promise<string> {
+  return bridgeFor(backend, cwd, endpoint).request(endpoint, purpose)
+}
+
+/** Ask the owner a control verb over the SAME private bridge the ticket mint uses. */
+export function mintGatewayControlWithPython(
+  backend: { command: string; env?: NodeJS.ProcessEnv },
+  cwd: string,
+  endpoint: TicketEndpoint,
+  verb: string,
+  params: Record<string, unknown> = {},
+  timeout = 5
+): Promise<unknown> {
+  return bridgeFor(backend, cwd, endpoint).control(endpoint, verb, params, timeout)
+}
+
+/** The control-verb client: the runtime's own bounded control channel, resolved like a mint. */
+export function createGatewayControlResolver(resolveBackend: () => Promise<ResolvedTicketBackend>, cwd: () => string) {
+  let cached: Promise<{ command: string; env?: NodeJS.ProcessEnv }> | undefined
+  let cachedGeneration = -1
+
+  return async (endpoint: TicketEndpoint, verb: string, params: Record<string, unknown> = {}, timeout = 5): Promise<unknown> => {
+    const generation = bridgeGeneration
+
+    if (!cached || cachedGeneration !== generation) {
+      cachedGeneration = generation
+
+      const flight = resolveBackend().then(ticketRuntimeFor).catch(error => {
+        if (cached === flight) { cached = undefined }
+        throw error
+      })
+
+      cached = flight
+    }
+
+    const backend = await cached
+
+    if (generation !== bridgeGeneration) { throw new Error('Gateway control runtime changed; retry connection') }
+
+    return mintGatewayControlWithPython(backend, cwd(), endpoint, verb, params, timeout)
+  }
 }
