@@ -125,6 +125,16 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         help="Wall-clock cap in seconds for one run of this job. The run is stopped at the "
             "budget and booked as a failure naming the cap (CronRuntimeCapExceeded), so a "
             "run that hangs cannot hold the scheduler. Omit for no cap.")
+    cron_create.add_argument("--max-prompt-tokens", dest="max_prompt_tokens",
+        help="Cost budget in prompt tokens for one run of this job (the unit usage_audit.jsonl "
+            "records). The wall clock says how long a run may hold the pipeline; this says how "
+            "much it may SPEND: the run is stopped at the budget and booked as a failure naming "
+            "the cost cap (CronCostCapExceeded), and the tokens it had spent are still priced. "
+            "Omit for no budget.")
+    cron_create.add_argument("--max-turns", dest="max_turns",
+        help="Cost budget in agent turns for one run of this job - the second cost bound, for a "
+            "job whose spend is many cheap calls. The run is stopped at whichever bound it "
+            "crosses first (--max-prompt-tokens or --max-turns). Omit for no budget.")
     cron_create.add_argument(
         "--continuity", dest="continuity", action="store_const", const=True, default=None,
         help="Each run wakes up with the job's own previous output injected "
@@ -207,6 +217,16 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         help="Wall-clock cap in seconds for one run of this job. The run is stopped at the "
             "budget and booked as a failure naming the cap (CronRuntimeCapExceeded). "
             "Pass empty string to remove the cap.")
+    cron_edit.add_argument("--max-prompt-tokens", dest="max_prompt_tokens",
+        help="Cost budget in prompt tokens for one run of this job (the unit usage_audit.jsonl "
+            "records). The wall clock says how long a run may hold the pipeline; this says how "
+            "much it may SPEND: the run is stopped at the budget and booked as a failure naming "
+            "the cost cap (CronCostCapExceeded). Pass empty string to remove the budget.")
+    cron_edit.add_argument("--max-turns", dest="max_turns",
+        help="Cost budget in agent turns for one run of this job - the second cost bound, for a "
+            "job whose spend is many cheap calls. The run is stopped at whichever bound it "
+            "crosses first (--max-prompt-tokens or --max-turns). Pass empty string to remove "
+            "the budget.")
 
     # lifecycle actions
     cron_pause = cron_subparsers.add_parser("pause", help="Pause a scheduled job")

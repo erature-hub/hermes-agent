@@ -739,6 +739,8 @@ def _action_create(a: dict[str, Any]) -> str:
             timezone=_normalize_optional_job_value(a["timezone"]),
             grace_minutes=a["grace_minutes"],
             max_runtime_seconds=a.get("max_runtime_seconds"),
+            # The cost budget: what ONE run may SPEND, in the units the usage ledger records.
+            max_prompt_tokens=a.get("max_prompt_tokens"), max_turns=a.get("max_turns"),
             pinned=bool(a["pinned"]),
             failure_deliver=_resolve_cron_context_deliver(_normalize_deliver_param(a["failure_deliver"])),
             catch_up=a["catch_up"], wrap_response=_wrap_response_override(a["wrap_response"]),
@@ -1002,6 +1004,12 @@ def _update_run_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[str
         updates["max_runtime_seconds"] = (
             None if isinstance(a["max_runtime_seconds"], str) and not a["max_runtime_seconds"].strip()
             else a["max_runtime_seconds"])
+    for _budget in ("max_prompt_tokens", "max_turns"):
+        # '' clears the budget; a positive integer sets it. The store validates the value.
+        if a.get(_budget) is not None:
+            updates[_budget] = (
+                None if isinstance(a[_budget], str) and not a[_budget].strip()
+                else a[_budget])
     if a["schedule"] is not None:
         parsed_schedule = parse_schedule(a["schedule"])
         updates["schedule"] = parsed_schedule
@@ -1111,7 +1119,9 @@ def cronjob(
     interpreter: Optional[str] = None,
     timezone: Optional[str] = None,
     grace_minutes: Optional[int | str] = None,
-    max_runtime_seconds: Optional[int | str] = None) -> str:
+    max_runtime_seconds: Optional[int | str] = None,
+    max_prompt_tokens: Optional[int | str] = None,
+    max_turns: Optional[int | str] = None) -> str:
     """Unified cron job management tool."""
     a = dict(locals())
     try:
@@ -1214,6 +1224,14 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
                 "type": "integer",
                 "description": "This job's own wall-clock budget in seconds for ONE run. The run is stopped at the budget and booked as a failure naming the cap, so a run that hangs cannot hold the scheduler (and a run killed mid-way still reports the work it already did). On update, '' removes the cap. Omit for no cap."
             },
+            "max_prompt_tokens": {
+                "type": "integer",
+                "description": "This job's own COST budget in prompt tokens for ONE run (the unit usage_audit.jsonl records). The wall clock says how long a run may hold the pipeline; this says how much it may SPEND. The run is stopped at the budget and booked as a failure naming the cost cap, and the tokens it had spent are still priced in the ledger. On update, '' removes the budget. Omit for no budget."
+            },
+            "max_turns": {
+                "type": "integer",
+                "description": "This job's own COST budget in agent turns for ONE run - the second cost bound, for a job whose spend is many cheap calls. The run is stopped at whichever bound it crosses first (max_prompt_tokens or max_turns) and booked as a failure naming that bound. On update, '' removes the budget. Omit for no budget."
+            },
             "script": {
                 "type": "string",
                 "description": _script_description("the profile HERMES_HOME")
@@ -1282,7 +1300,7 @@ _HANDLER_FORWARDED_ARGS = (
     "job_id", "prompt", "schedule", "name", "repeat", "deliver", "failure_deliver", "skill", "skills", "reason",
     "script", "context_from", "continuity", "enabled_toolsets", "workdir", "no_agent", "attach_to_session",
     "paused_reason", "pinned", "timezone", "grace_minutes", "catch_up", "wrap_response",
-    "max_runtime_seconds")
+    "max_runtime_seconds", "max_prompt_tokens", "max_turns")
 
 
 def _cronjob_handler(args, **kw):

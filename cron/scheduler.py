@@ -1,4 +1,4 @@
-# health: allow FILE_LINES -- security fix for #82010: distinguish an explicitly-empty toolset allowlist (fail closed, nothing allowed) from an absent one (no restriction); the added lines are minimal fail-closed branches at this existing chokepoint. Also #141468: match the `mcp-<server>` toolset spelling so a narrow job's MCP allowlist is not widened into every enabled server — a minimal branch at the same chokepoint. Also cron terminal booking: a tool-guardrail halt and the per-job `max_runtime_seconds` cap must fail the fire instead of booking `cron_complete`/`ok`; the logic lives in `cron/run_termination.py` and only its calls sit here (wait loop, result seam, session finalize, failure copy).
+# health: allow FILE_LINES -- security fix for #82010: distinguish an explicitly-empty toolset allowlist (fail closed, nothing allowed) from an absent one (no restriction); the added lines are minimal fail-closed branches at this existing chokepoint. Also #141468: match the `mcp-<server>` toolset spelling so a narrow job's MCP allowlist is not widened into every enabled server — a minimal branch at the same chokepoint. Also cron terminal booking: a tool-guardrail halt and the per-job `max_runtime_seconds` cap must fail the fire instead of booking `cron_complete`/`ok`; the logic lives in `cron/run_termination.py` and only its calls sit here (wait loop, result seam, session finalize, failure copy). Also the per-job COST budget (`max_prompt_tokens` / `max_turns`): the same wait loop checks what the fire may SPEND, and the failure seam prices the stopped fire in the usage ledger (the tokens a killed fire had spent, which were previously written as null).
 """Cron job scheduler: tick() runs due jobs (gateway calls it every 60s from a background thread).
 A file lock (~/.hermes/cron/.tick.lock) keeps overlapping processes to one tick at a time.
 """
@@ -1387,6 +1387,10 @@ def drain_delivery_queue(adapters, loop) -> int:
 _DEFAULT_SCRIPT_TIMEOUT = 3600  # seconds (1 hour)
 # Backward-compatible module override used by tests and emergency monkeypatches.
 _SCRIPT_TIMEOUT = _DEFAULT_SCRIPT_TIMEOUT
+# How often the agent wait loop re-reads the run's bounds (silence, wall clock, cost budget).
+# Module level so the cadence is one fact, not a local: the cost budget's detection latency is
+# this interval, and a test needs to shorten it.
+_CRON_POLL_INTERVAL = 5.0
 _RUN_CLAIM_HEARTBEAT_SECONDS = 60.0
 _FIRE_CLAIM_HEARTBEAT_GRACE_SECONDS = _RUN_CLAIM_HEARTBEAT_SECONDS * 3
 # Pause before re-sampling a fire-claim heartbeat miss; a genuinely re-owned claim misses twice.
@@ -1876,14 +1880,20 @@ def _run_agent_with_watchdog(
 ) -> dict:
     """Run ``agent.run_conversation`` on a worker thread under the inactivity (not wall-clock)
     watchdog: default 600s, override HERMES_CRON_TIMEOUT, 0 = unlimited. A job's own
-    ``max_runtime_seconds`` (when set) additionally caps the whole fire on the wall clock."""
+    ``max_runtime_seconds`` (when set) additionally caps the whole fire on the wall clock, and
+    a job's own ``max_prompt_tokens`` / ``max_turns`` caps what it may SPEND."""
     _cron_timeout = _cron_inactivity_seconds()
     _cron_inactivity_limit = _cron_timeout if _cron_timeout > 0 else None
     # Per-job wall-clock budget (cron/run_termination.py). Unlike the inactivity limit this is a
     # CAP on the whole fire, not on silence: a job that keeps working past its declared
     # max_runtime_seconds is stopped and booked as a failure.
     _runtime_cap = run_termination.runtime_cap(job)
-    _POLL_INTERVAL = 5.0
+    # Per-job COST budget (cron/run_termination.py). The wall clock says how long a fire may hold
+    # the pipeline; this says how much it may spend. Measured on the aisuite-pr-triage lane: 92
+    # fires billed 448,542,515 prompt tokens, and two fires 79 and 96 minutes long billed
+    # 39,590,888 and 14,463,325 - the clock does not predict the cost.
+    _cost_cap = run_termination.cost_cap(job)
+    _POLL_INTERVAL = _CRON_POLL_INTERVAL
     # Heartbeat the one-shot run_claim while alive: without it a long run looks like a dead owner
     # and gets re-dispatched / stale-removed out from under the live run.
     # Keep the one-shot run_claim fresh while the run is alive (#62002): the claim TTL is a dead-owner
@@ -1964,7 +1974,7 @@ def _run_agent_with_watchdog(
             # loop / hung ``get_activity_summary`` on this thread can no longer keep the 600s inactivity
             # limit from firing (#94285).
             _watch_thread.start()
-        if (_cron_inactivity_limit is None and _runtime_cap is None
+        if (_cron_inactivity_limit is None and _runtime_cap is None and _cost_cap is None
                 and not _is_oneshot and cancel_event is None):
             result = _cron_future.result()
         else:
@@ -1978,6 +1988,11 @@ def _run_agent_with_watchdog(
                     result = _cron_future.result()
                     break
                 if _inactivity_timeout:
+                    break
+                # The cost budget is checked before the wall clock: it is the tighter of the two
+                # limits by design (it is what the job is allowed to spend), and the failure text
+                # names the budget that was passed.
+                if _cost_cap is not None and _cost_cap.exceeded(agent):
                     break
                 if _runtime_cap is not None and _runtime_cap.expired():
                     break
@@ -1994,6 +2009,9 @@ def _run_agent_with_watchdog(
     if _inactivity_timeout:
         raise_inactivity_timeout(agent, job_name, _cron_inactivity_limit,
                                  tripped_idle=_trip_sample.get("idle_s"))
+
+    if _cost_cap is not None:
+        _cost_cap.raise_if_exceeded(agent, job_name, _cron_future)
 
     if _runtime_cap is not None:
         _runtime_cap.raise_if_expired(agent, job_name, _cron_future)
@@ -2445,18 +2463,35 @@ class _FireAudit:
         self.fire_id = uuid.uuid4().hex
         self.t_start = time.monotonic()
 
-    def write(self, result: dict, error: Optional[str]) -> None:
+    def write(self, result: dict, error: Optional[str], *,
+              usage: Optional[dict] = None, stop_reason: Optional[str] = None) -> None:
+        """One ledger line for this fire.
+
+        ``usage`` is the spend the agent had reported when a STOPPED fire was killed. A fire
+        that never returns a result carries no token counters in ``result``, so the ledger
+        would write nulls for exactly the runs that burned the most - the cap-killed fire is
+        the one nobody can price. ``stop_reason`` names which bound stopped the run
+        (``cost_cap`` / ``runtime_cap`` / ``guardrail_halt``), so the wall clock and the cost
+        budget stay distinguishable in the ledger without parsing prose.
+        """
+        def _tokens(name: str) -> Optional[int]:
+            value = result.get(name)
+            if value is None and usage:
+                value = usage.get(name)
+            return value
+
         _write_usage_audit({
             "ts": _utcnow_iso_ms(),
             "job_id": self.job_id,
             "fire_id": self.fire_id,
-            "prompt_tokens": result.get("prompt_tokens"),
-            "completion_tokens": result.get("completion_tokens"),
-            "total_tokens": result.get("total_tokens"),
+            "prompt_tokens": _tokens("prompt_tokens"),
+            "completion_tokens": _tokens("completion_tokens"),
+            "total_tokens": _tokens("total_tokens"),
             "response_silent": bool(result.get("response_silent")),
             "deliver_target": self.job.get("deliver"),
             "model": self.model or None,
             "duration_ms": int((time.monotonic() - self.t_start) * 1000),
+            "stop_reason": stop_reason,
             "error": error})
 
 
@@ -2551,7 +2586,10 @@ def run_job(
             + f"{_RESPONSE_FRAME}{len(logged_response)}\n{_RESPONSE_HEADING}{logged_response}{_RESPONSE_TERMINATOR}"
         )
         logger.info("Job '%s' completed successfully", job_name)
-        _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), None)
+        # The result carries the token totals when the turn reports them; the agent's own counters
+        # are the fallback, so a successful fire is never written as "no usage recorded".
+        _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")),
+                     None, usage=run_termination.usage_snapshot(agent))
         return True, output, final_response, None
 
     except (Exception, ConfigBackendUnavailable) as e:  # the plane being down fails THIS fire only
@@ -2578,7 +2616,15 @@ def run_job(
             logger.debug("Job '%s': unreachable-failure classification failed", job_id)
         # No audit row when we failed before the agent existed; the audit write must never raise.
         if _audit is not None:
-            _audit.write(result, error_msg)
+            # Price the stopped fire. A run killed by a cap (cost or wall clock) never returns a
+            # result, so the tokens it spent live only on the agent - without this the ledger
+            # records null for the most expensive fires, which is the defect this row prices.
+            # The cap freezes the snapshot at the moment of the kill; the live counters are the
+            # fallback for a failure that was not a cap.
+            _audit.write(
+                result, error_msg,
+                usage=getattr(e, "usage", None) or run_termination.usage_snapshot(agent),
+                stop_reason=run_termination.stop_reason_for(e))
         from cron.scheduler_diagnostics import format_run_error
         output = (
             _run_doc_header(job, f"{job_name} (FAILED)", job_id, prompt)
