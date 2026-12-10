@@ -1,4 +1,4 @@
-# health: allow FILE_LINES -- security fix for #82010: distinguish an explicitly-empty toolset allowlist (fail closed, nothing allowed) from an absent one (no restriction); the added lines are minimal fail-closed branches at this existing chokepoint
+# health: allow FILE_LINES -- security fix for #82010: distinguish an explicitly-empty toolset allowlist (fail closed, nothing allowed) from an absent one (no restriction); the added lines are minimal fail-closed branches at this existing chokepoint. Also the per-job COST budget (`max_prompt_tokens` / `max_turns`): the store validates the budgets at its edge, exactly where `max_runtime_seconds` is already validated.
 """Cron job storage: ~/.hermes/cron/jobs.json; output in
 ~/.hermes/cron/output/{job_id}/{timestamp}.md"""
 
@@ -1735,6 +1735,50 @@ def _normalize_max_runtime_seconds(value: Any) -> Optional[int]:
     return seconds
 
 
+def _normalize_max_prompt_tokens(value: Any) -> Optional[int]:
+    """A job's own prompt-token budget for ONE run, or None for "no budget".
+
+    The wall clock bounds how long a fire may hold the pipeline; this bounds what it may SPEND.
+    The unit is the one ``usage_audit.jsonl`` records as ``prompt_tokens``, so the budget and
+    the ledger speak the same language and a stopped fire can be priced.
+
+    Validated HERE, at the store's edge, so an unusable budget is refused where the operator set
+    it rather than silently ignored at run time (a budget of 0 that reads as "no budget" would
+    leave the job unbounded while the operator believes it is bounded). An empty string CLEARS
+    the budget.
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool):
+        raise ValueError("max_prompt_tokens must be a positive number of tokens.")
+    try:
+        tokens = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("max_prompt_tokens must be a positive number of tokens.") from None
+    if tokens <= 0:
+        raise ValueError("max_prompt_tokens must be greater than 0 (omit it for no budget).")
+    return tokens
+
+
+def _normalize_max_turns(value: Any) -> Optional[int]:
+    """A job's own turn budget for ONE run, or None for "no budget".
+
+    The second cost bound: turns are the unit a job that makes many cheap calls spends in.
+    Same edge validation as ``max_prompt_tokens``; an empty string CLEARS the budget.
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool):
+        raise ValueError("max_turns must be a positive number of turns.")
+    try:
+        turns = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("max_turns must be a positive number of turns.") from None
+    if turns <= 0:
+        raise ValueError("max_turns must be greater than 0 (omit it for no budget).")
+    return turns
+
+
 _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "model": _normalize_job_optional_text,
     "provider": _normalize_job_optional_text,
@@ -1753,6 +1797,8 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "catch_up": _normalize_catch_up,
     "wrap_response": normalize_wrap_response,
     "max_runtime_seconds": _normalize_max_runtime_seconds,
+    "max_prompt_tokens": _normalize_max_prompt_tokens,
+    "max_turns": _normalize_max_turns,
 }
 _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     # [] is an explicit zero-tool allowlist and must survive the update path as [] too (#82010).
@@ -1769,6 +1815,8 @@ _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "catch_up": _normalize_catch_up,
     "wrap_response": normalize_wrap_response,
     "max_runtime_seconds": _normalize_max_runtime_seconds,
+    "max_prompt_tokens": _normalize_max_prompt_tokens,
+    "max_turns": _normalize_max_turns,
 }
 
 
@@ -1825,6 +1873,8 @@ def create_job(
     grace_minutes: Optional[int] = None,
     wrap_response: Optional[bool] = None,
     max_runtime_seconds: Optional[int] = None,
+    max_prompt_tokens: Optional[int] = None,
+    max_turns: Optional[int] = None,
 ) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
 
@@ -1839,7 +1889,10 @@ def create_job(
     wall clock (None/'' = inherit the profile zone). grace_minutes: catch-up window override
     (0 = never catch up). wrap_response: None inherits cron.wrap_response, a bool overrides it.
     max_runtime_seconds: this job's own wall-clock budget for ONE run; the run is stopped at it
-    and booked as a failure naming the cap (None = no cap)."""
+    and booked as a failure naming the cap (None = no cap). max_prompt_tokens / max_turns: this
+    job's own COST budget for ONE run, in the units ``usage_audit.jsonl`` records; the run is
+    stopped at whichever bound it crosses first and booked as a failure naming that bound
+    (None = no budget)."""
     if not isinstance(paused, bool):
         raise ValueError("paused must be a boolean.")
     if paused_reason is not None and not isinstance(paused_reason, str):
@@ -1932,6 +1985,8 @@ def create_job(
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
         ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
         ("max_runtime_seconds", f["max_runtime_seconds"]),
+        ("max_prompt_tokens", f["max_prompt_tokens"]),
+        ("max_turns", f["max_turns"]),
     ):
         if value is not None:
             job[key] = value
