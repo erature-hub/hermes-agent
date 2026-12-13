@@ -121,6 +121,10 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         help="Catch-up window override in minutes (0-1440) for a cron schedule. "
             "Default: half the period, clamped to 2-120 minutes. 0 = never catch up "
             "(a missed occurrence is skipped, not run late).")
+    cron_create.add_argument("--max-runtime-seconds", dest="max_runtime_seconds",
+        help="Wall-clock cap in seconds for one run of this job. The run is stopped at the "
+            "budget and booked as a failure naming the cap (CronRuntimeCapExceeded), so a "
+            "run that hangs cannot hold the scheduler. Omit for no cap.")
     cron_create.add_argument(
         "--continuity", dest="continuity", action="store_const", const=True, default=None,
         help="Each run wakes up with the job's own previous output injected "
@@ -199,6 +203,10 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     cron_edit.add_argument("--grace-minutes", dest="grace_minutes",
         help="Catch-up window override in minutes (0-1440). 0 = never catch up. "
             "Pass empty string to restore the computed window.")
+    cron_edit.add_argument("--max-runtime-seconds", dest="max_runtime_seconds",
+        help="Wall-clock cap in seconds for one run of this job. The run is stopped at the "
+            "budget and booked as a failure naming the cap (CronRuntimeCapExceeded). "
+            "Pass empty string to remove the cap.")
 
     # lifecycle actions
     cron_pause = cron_subparsers.add_parser("pause", help="Pause a scheduled job")

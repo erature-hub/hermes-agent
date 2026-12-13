@@ -16,10 +16,13 @@ Refused, never stopped:
 """
 from __future__ import annotations
 
+import logging
 import os
 import time
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # Graceful drain before the guarded force kill; an idle old gateway exits in well under a second.
 _GRACEFUL_STOP_SECONDS = 10.0
@@ -32,6 +35,11 @@ REFUSAL_DETAIL = {
     "owner_unverified": "an older Hermes gateway owns this profile and was not verified; run: hermes gateway stop",
     "owner_did_not_exit": "an older Hermes gateway owns this profile and did not stop; run: hermes gateway stop",
     "owner_unreachable": "an older Hermes gateway owns this profile; run: hermes gateway stop",
+    "owner_busy": (
+        "an older Hermes gateway owns this profile and is running a cron job; it was NOT replaced "
+        "so the running job is not killed mid-fire -- wait for the job to finish, then run: "
+        "hermes gateway stop"
+    ),
 }
 
 
@@ -107,6 +115,90 @@ def _wait_gone(pid: int, seconds: float) -> bool:
     return True
 
 
+def owner_has_live_cron_fire(home: Path, pid: int) -> bool:
+    """True when the gateway process *pid* owns a cron fire that is still running.
+
+    A cron fire dies with the gateway that runs it, and every review it had not yet posted dies
+    with it. Measured on the vox aisuite-pr-triage lane: a gateway killed mid-fire left three PRs
+    half-reviewed and no record of which, so the operator could not tell whether a review was
+    already posted. Replacing an owner that is mid-fire is not a clean swap, it is a loss.
+
+    The evidence is the cron EXECUTION LEDGER, not the gateway's own answer: the ledger row
+    names the owner pid and the attempt's status, and it survives the owner's death (the
+    recovery sweep reads it on the next boot to settle the orphaned fire). A WEDGED owner --
+    the case this guard exists for -- cannot answer a control-socket query, but its ledger rows
+    are on disk.
+
+    EVERY profile's ledger is read, not just the owner's home: one multiplexed gateway runs
+    every profile's fires, and each profile's attempts live in that profile's own cron store.
+    Reading only the launch home would miss every served profile's live fire -- which is
+    exactly the lane that got orphaned.
+
+    Read-only and fail-OPEN: a ledger that cannot be read (no store, a locked file, a vanished
+    profile) must never be the reason a replacement is refused -- the guard exists to save a
+    fire, not to wedge a host.
+    """
+    for store_home in _cron_store_homes(home):
+        try:
+            from agent.runtime_scope import bind_profile_scope
+            from cron.executions import list_executions
+            from cron.jobs import use_cron_store
+
+            # The ledger resolves its path from the ACTIVE HERMES_HOME, so scoping the cron
+            # store alone would read the launch home's ledger for every profile (and the live
+            # fire would never be found). Scope the PROFILE (home + secrets + terminal policy
+            # together) and the cron store, the way the scheduler scopes a profile tick.
+            with bind_profile_scope(store_home, hydrate_secrets=False):
+                with use_cron_store(store_home):
+                    rows = list_executions(limit=200)
+        except Exception as exc:  # health: allow BLE001 -- an unreadable ledger must not wedge the host
+            logger.debug("Cron ledger for %s unreadable while checking the owner's live fire: %s",
+                         store_home, exc)
+            continue
+        for row in rows:
+            try:
+                if str(row.get("pid") or "") != str(pid):
+                    continue
+                if str(row.get("status") or "") not in ("claimed", "running"):
+                    continue
+                return True
+            except Exception as exc:  # health: allow BLE001 -- a malformed row must not wedge the host
+                logger.debug("Malformed cron execution row while checking the owner's live fire: %s", exc)
+                continue
+    return False
+
+
+def _cron_store_homes(home: Path) -> list[Path]:
+    """The homes whose cron ledger may hold a fire owned by one gateway process.
+
+    The owner's own home first, then every profile home under the install root: one gateway
+    process ticks every profile's store, so its fires are spread across their ledgers.
+    """
+    homes: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(candidate: Path) -> None:
+        key = str(candidate)
+        if key in seen:
+            return
+        seen.add(key)
+        homes.append(candidate)
+
+    _add(Path(home))
+    try:
+        from hermes_constants import get_default_hermes_root
+
+        root = Path(get_default_hermes_root())
+        profiles_dir = root / "profiles"
+        if profiles_dir.is_dir():
+            for entry in sorted(profiles_dir.iterdir()):
+                if entry.is_dir():
+                    _add(entry)
+    except Exception as exc:  # health: allow BLE001 -- the owner's own home is still checked
+        logger.debug("Could not enumerate profile cron stores while checking the owner's live fire: %s", exc)
+    return homes
+
+
 def replace_incompatible_owner(home: Path, *, deadline: float) -> str | None:
     """Stop the older-Hermes gateway answering for *home*; None once it is gone, else a refusal code
     (see :data:`REFUSAL_DETAIL`). Never starts anything: the caller's ensure loop does that."""
@@ -125,6 +217,12 @@ def replace_incompatible_owner(home: Path, *, deadline: float) -> str | None:
     if isinstance(verdict, str):
         return verdict
     pid, start_time = verdict
+    # An owner with a cron fire in flight is NOT replaced: the fire dies with the owner, and
+    # every review it had not yet posted is lost. A wedged owner (the case this path exists for)
+    # cannot answer a control-socket query, so the ledger -- which names the owner pid and
+    # survives the owner's death -- is the evidence. Refuse instead of killing.
+    if owner_has_live_cron_fire(home, pid):
+        return "owner_busy"
     _write_planned_stop(control, pid, start_time)
     graceful = min(_GRACEFUL_STOP_SECONDS, max(deadline - time.monotonic() - _FORCED_STOP_SECONDS, 1.0))
     try:

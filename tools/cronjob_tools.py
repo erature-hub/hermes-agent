@@ -738,6 +738,7 @@ def _action_create(a: dict[str, Any]) -> str:
             reasoning_effort=a["reasoning_effort"], interpreter=a["interpreter"],
             timezone=_normalize_optional_job_value(a["timezone"]),
             grace_minutes=a["grace_minutes"],
+            max_runtime_seconds=a.get("max_runtime_seconds"),
             pinned=bool(a["pinned"]),
             failure_deliver=_resolve_cron_context_deliver(_normalize_deliver_param(a["failure_deliver"])),
             catch_up=a["catch_up"], wrap_response=_wrap_response_override(a["wrap_response"]),
@@ -996,6 +997,11 @@ def _update_run_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[str
             kind = (_pick(updates, job, "schedule") or {}).get("kind")
             if kind != "cron":
                 return "grace_minutes only applies to cron schedules."
+    if a.get("max_runtime_seconds") is not None:
+        # '' clears the cap; a positive integer sets it. The store validates the value.
+        updates["max_runtime_seconds"] = (
+            None if isinstance(a["max_runtime_seconds"], str) and not a["max_runtime_seconds"].strip()
+            else a["max_runtime_seconds"])
     if a["schedule"] is not None:
         parsed_schedule = parse_schedule(a["schedule"])
         updates["schedule"] = parsed_schedule
@@ -1104,7 +1110,8 @@ def cronjob(
     pinned: Optional[bool] = None,
     interpreter: Optional[str] = None,
     timezone: Optional[str] = None,
-    grace_minutes: Optional[int | str] = None) -> str:
+    grace_minutes: Optional[int | str] = None,
+    max_runtime_seconds: Optional[int | str] = None) -> str:
     """Unified cron job management tool."""
     a = dict(locals())
     try:
@@ -1203,6 +1210,10 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
                 "enum": ["on", "off", "inherit"],
                 "description": "Per-job override for the 'Cronjob Response: <name>' header and 'To stop or manage this job...' footer around delivered output. 'on' wraps; 'off' delivers the raw output verbatim (useful for briefings meant to read clean); 'inherit' removes an override so the job follows the global cron.wrap_response again. Omit to leave it unchanged (a new job inherits)."
             },
+            "max_runtime_seconds": {
+                "type": "integer",
+                "description": "This job's own wall-clock budget in seconds for ONE run. The run is stopped at the budget and booked as a failure naming the cap, so a run that hangs cannot hold the scheduler (and a run killed mid-way still reports the work it already did). On update, '' removes the cap. Omit for no cap."
+            },
             "script": {
                 "type": "string",
                 "description": _script_description("the profile HERMES_HOME")
@@ -1270,7 +1281,8 @@ def check_cronjob_requirements() -> bool:
 _HANDLER_FORWARDED_ARGS = (
     "job_id", "prompt", "schedule", "name", "repeat", "deliver", "failure_deliver", "skill", "skills", "reason",
     "script", "context_from", "continuity", "enabled_toolsets", "workdir", "no_agent", "attach_to_session",
-    "paused_reason", "pinned", "timezone", "grace_minutes", "catch_up", "wrap_response")
+    "paused_reason", "pinned", "timezone", "grace_minutes", "catch_up", "wrap_response",
+    "max_runtime_seconds")
 
 
 def _cronjob_handler(args, **kw):
