@@ -41,6 +41,38 @@ _TRANSIENT_HTTP_NEEDLES = _TRANSIENT_OSERROR_NEEDLES + (
 _TRANSIENT_ERRNOS = frozenset({
     errno.ECONNREFUSED, errno.ECONNRESET, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ENETDOWN,
     errno.ETIMEDOUT, errno.EAGAIN})
+# A stream that dies mid-flight: the provider accepted the request and then closed the
+# connection before the body finished. These are transport failures, not model refusals, and
+# they leave the run with no completed assistant turn -- exactly the shape a bounded
+# automatic re-run can safely repeat.
+_STREAM_CUT_NEEDLES = (
+    "incomplete chunked read",
+    "peer closed connection",
+    "the pipe has been ended",
+    "server disconnected",
+    "connection reset by peer",
+    "remote end closed connection",
+    "response ended prematurely",
+)
+
+
+def is_transient_stream_cut_error(exc: BaseException) -> bool:
+    """True when the failure is a transport cut mid-stream (the response body was truncated).
+
+    The upstream accepted the request and then died before the body finished, so the turn
+    produced no assistant turn at all. That is a transport fault, not a model refusal, and the
+    run consumed no tool side effect -- the same proof the bounded automatic re-run ladder
+    (``cron/unreachable_retry.py``) needs before it may repeat a fire.
+    """
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        msg = str(cur).lower()
+        if any(needle in msg for needle in _STREAM_CUT_NEEDLES):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def _is_transient_provider_resolve_error(exc: BaseException) -> bool:
