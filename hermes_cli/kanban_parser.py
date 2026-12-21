@@ -331,6 +331,9 @@ _SPECS = [
     _cmd("unblock", [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
         _TASK_IDS,
+        _arg("--force", action="store_true",
+             help="Operator override: release a human-parked or [GATE]/[LOCK] card. "
+                  "Ordinary unblocks are wave-safe and refuse those cards."),
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
     _cmd("request-review", [
         _TASK_ID,

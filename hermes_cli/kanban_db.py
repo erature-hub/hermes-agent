@@ -1991,8 +1991,8 @@ def _park_intent(
     respawned without the human input it was waiting for.
 
     ``_has_sticky_block`` reads that log: the newest ``blocked``/``unblocked``
-    event decides, so an explicit ``kanban_unblock`` releases the park — the
-    guard must not turn a park into a permanent one.
+    event decides, so an explicit ``unblock_task(..., force=True)`` releases
+    the park — the guard must not turn a park into a permanent one.
 
     The ``block_kind`` COLUMN is the weaker, fallback authority: it names the
     gate holding the card, and it is what survives when the log is lost (a
@@ -2093,17 +2093,21 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     promoted = 0
     with write_txn(conn):
         todo_rows = conn.execute(
-            "SELECT id, status, block_kind, consecutive_failures, max_retries "
+            "SELECT id, title, status, block_kind, consecutive_failures, max_retries "
             "FROM tasks WHERE status IN ('todo', 'blocked')"
         ).fetchall()
         for row in todo_rows:
             task_id = row["id"]
             cur_status = row["status"]
+            if is_gate_card_title(_row_get(row, "title")):
+                # Structural lock, not work: never auto-promote it, even if a
+                # writer cleared its status or lost the blocked event.
+                continue
             if _park_intent(conn, task_id, _row_get(row, "block_kind")):
                 # Held for a human. The park lives in the EVENT LOG, so it is
                 # honoured whatever the status column drifted to (``todo`` as
-                # well as ``blocked``); only an explicit ``unblock_task`` may
-                # release it.
+                # well as ``blocked``); only an explicit
+                # ``unblock_task(..., force=True)`` may release it.
                 continue
             parents = conn.execute(
                 "SELECT t.status FROM tasks t "
@@ -2230,6 +2234,13 @@ def claim_task(
         # Single enforcement point: never ready -> running with an undone
         # parent, whichever writer set 'ready'. Demote to 'todo';
         # recompute_ready re-promotes when the parents finish.
+        gate_row = conn.execute(
+            "SELECT title FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if is_gate_card_title(_row_get(gate_row, "title")):
+            # A structural lock is never claimable, even if a writer set it
+            # ready or the event log lost its park.
+            return None
         if not _parents_satisfied(conn, task_id):
             conn.execute(
                 "UPDATE tasks SET status = 'todo' "
@@ -2260,6 +2271,11 @@ def claim_review_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        gate_row = conn.execute(
+            "SELECT title FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if is_gate_card_title(_row_get(gate_row, "title")):
+            return None
         if not _parents_satisfied(conn, task_id):
             demoted = conn.execute(
                 "UPDATE tasks SET status = 'todo' "
@@ -3625,50 +3641,6 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     return "ready" if _parents_satisfied(conn, task_id) else "todo"
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
-    """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
-    when that is where it left off), closing any leaked run first."""
-    now = int(time.time())
-    with write_txn(conn):
-        resume_status = (
-            _resume_status_from_events(conn, task_id)
-            if _task_status(conn, task_id) == "blocked"
-            else "ready"
-        )
-        _reclaim_dangling_run(
-            conn, task_id, statuses=("blocked", "scheduled"), now=now,
-            note="invariant recovery on unblock",
-        )
-        # Re-gate on parent completion before restoring the source phase.
-        landing_status = _landing_status_after_parents(conn, task_id)
-        new_status = (
-            "review"
-            if landing_status == "ready" and resume_status == "review"
-            else landing_status
-        )
-        # ``block_kind``/``block_recurrences`` deliberately survive the unblock:
-        # resetting them is the amnesia that let cron-unblock <-> re-block loop
-        # unbounded; only complete_task clears them. ``consecutive_failures``
-        # (the dispatcher's spawn/crash counter) IS reset — a deliberate unblock
-        # is a fresh start for the retry budget.
-        cur = conn.execute(
-            "UPDATE tasks SET status = ?, current_run_id = NULL, "
-            "consecutive_failures = 0, last_failure_error = NULL "
-            "WHERE id = ? AND status IN ('blocked', 'scheduled')", (new_status, task_id),
-        )
-        if cur.rowcount != 1:
-            return False
-        _append_event(
-            conn, task_id, "unblocked",
-            (
-                {"status": new_status, "resume_status": resume_status}
-                if new_status != "ready" or resume_status != "ready"
-                else None
-            ),
-        )
-        return True
-
-
 def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
     """``review`` -> ``ready``/``todo`` so the implementer re-runs on the new
     comments; restores the implementer from the ``review_requested`` event.
@@ -4316,4 +4288,11 @@ from hermes_cli.kanban_db_dispatch import (
     _worker_alive,
     _worker_survived_termination,
     _worker_terminal_timeout_env,
+)
+from hermes_cli.kanban_db_unblock_wave import (
+    _GATE_TITLE_RE,
+    is_gate_card_title,
+    unblock_refusal_reason,
+    unblock_task,
+    unblock_wave,
 )

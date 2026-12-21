@@ -1287,8 +1287,11 @@ def _handle_unblock(args: dict, **kw) -> str:
     _check(tid, "task_id is required")
     tid = str(tid)
     _enforce_worker_task_ownership(tid)
+    force = bool(args.get("force", False))
     with _board(args.get("board")) as (kb, conn):
-        _check(kb.unblock_task(conn, tid), f"could not unblock {tid} (not blocked or unknown)")
+        _check(kb.unblock_task(conn, tid, force=force),
+               f"could not unblock {tid} (not blocked, human-parked, or a [GATE]/[LOCK] card; "
+               f"pass force=true only for an approved operator release)")
         return _ok(task_id=tid, **_fields(kb.get_task(conn, tid), ("status",)))
 
 
