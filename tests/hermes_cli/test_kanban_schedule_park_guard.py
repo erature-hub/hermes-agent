@@ -163,7 +163,7 @@ def test_explicit_unblock_still_releases_the_park(kanban_home: Path) -> None:
         _park(conn, task_id)
         assert kb.schedule_task(conn, task_id, reason="defer to tomorrow") is False
 
-        assert kb.unblock_task(conn, task_id) is True
+        assert kb.unblock_task(conn, task_id, force=True) is True
         released = kb.get_task(conn, task_id)
         assert released.status == "ready", "the operator's release is not a park"
         assert kb.human_park_kind(conn, task_id) is None

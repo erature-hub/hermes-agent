@@ -1991,8 +1991,8 @@ def _park_intent(
     respawned without the human input it was waiting for.
 
     ``_has_sticky_block`` reads that log: the newest ``blocked``/``unblocked``
-    event decides, so an explicit ``kanban_unblock`` releases the park — the
-    guard must not turn a park into a permanent one.
+    event decides, so an explicit ``unblock_task(..., force=True)`` releases
+    the park — the guard must not turn a park into a permanent one.
 
     The ``block_kind`` COLUMN is the weaker, fallback authority: it names the
     gate holding the card, and it is what survives when the log is lost (a
@@ -2011,6 +2011,43 @@ def _park_intent(
         (task_id,),
     ).fetchone()
     return released is None
+
+
+_GATE_TITLE_RE = re.compile(r"^\s*\[(?:gate|lock)\b", re.IGNORECASE)
+
+
+def is_gate_card_title(title: Optional[str]) -> bool:
+    """True for a structural ``[GATE]``/``[LOCK]`` card.
+
+    Gate cards are locks, not work: they hold an epic open and must never be
+    dispatched. The prefix is deliberately title-based rather than
+    ``block_kind``-based — the gate that motivated this guard was created
+    ``blocked`` with ``block_kind IS NULL``, so a column filter could not see it.
+    """
+    return bool(title and _GATE_TITLE_RE.match(title))
+
+
+def unblock_refusal_reason(
+    conn: sqlite3.Connection, task_id: str,
+) -> Optional[str]:
+    """Why an automated/wave unblock must skip this card, or ``None``.
+
+    ``gate`` is the structural lock title; ``human_park`` is the EVENT-LOG park
+    from :func:`_park_intent` (the ``block_kind`` column alone is not enough:
+    ``unblock_task`` deliberately preserves it after release, and a gate can be
+    created ``blocked`` with no ``block_kind`` at all). ``not_found`` is returned
+    for an unknown id; any other card may be unblocked by a wave.
+    """
+    row = conn.execute(
+        "SELECT title, block_kind FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if row is None:
+        return "not_found"
+    if is_gate_card_title(_row_get(row, "title")):
+        return "gate"
+    if _park_intent(conn, task_id, _row_get(row, "block_kind")):
+        return "human_park"
+    return None
 
 
 def human_park_kind(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
@@ -2093,17 +2130,21 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     promoted = 0
     with write_txn(conn):
         todo_rows = conn.execute(
-            "SELECT id, status, block_kind, consecutive_failures, max_retries "
+            "SELECT id, title, status, block_kind, consecutive_failures, max_retries "
             "FROM tasks WHERE status IN ('todo', 'blocked')"
         ).fetchall()
         for row in todo_rows:
             task_id = row["id"]
             cur_status = row["status"]
+            if is_gate_card_title(_row_get(row, "title")):
+                # Structural lock, not work: never auto-promote it, even if a
+                # writer cleared its status or lost the blocked event.
+                continue
             if _park_intent(conn, task_id, _row_get(row, "block_kind")):
                 # Held for a human. The park lives in the EVENT LOG, so it is
                 # honoured whatever the status column drifted to (``todo`` as
-                # well as ``blocked``); only an explicit ``unblock_task`` may
-                # release it.
+                # well as ``blocked``); only an explicit
+                # ``unblock_task(..., force=True)`` may release it.
                 continue
             parents = conn.execute(
                 "SELECT t.status FROM tasks t "
@@ -2230,6 +2271,13 @@ def claim_task(
         # Single enforcement point: never ready -> running with an undone
         # parent, whichever writer set 'ready'. Demote to 'todo';
         # recompute_ready re-promotes when the parents finish.
+        gate_row = conn.execute(
+            "SELECT title FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if is_gate_card_title(_row_get(gate_row, "title")):
+            # A structural lock is never claimable, even if a writer set it
+            # ready or the event log lost its park.
+            return None
         if not _parents_satisfied(conn, task_id):
             conn.execute(
                 "UPDATE tasks SET status = 'todo' "
@@ -2260,6 +2308,11 @@ def claim_review_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        gate_row = conn.execute(
+            "SELECT title FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if is_gate_card_title(_row_get(gate_row, "title")):
+            return None
         if not _parents_satisfied(conn, task_id):
             demoted = conn.execute(
                 "UPDATE tasks SET status = 'todo' "
@@ -3625,9 +3678,23 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     return "ready" if _parents_satisfied(conn, task_id) else "todo"
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
-    """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
-    when that is where it left off), closing any leaked run first."""
+def unblock_task(
+    conn: sqlite3.Connection, task_id: str, *, force: bool = False,
+) -> bool:
+    """``blocked``/``scheduled`` -> its resumable phase (parent re-gated;
+    ``review`` when that is where it left off), closing any leaked run first.
+
+    A normal unblock is WAVE-SAFE: it refuses a human-parked card (the
+    event-log park from :func:`_park_intent`) and a structural
+    ``[GATE]``/``[LOCK]`` card, so an automated release cannot turn a lock or
+    a pending human decision into claimable work. ``force=True`` is the
+    explicit operator override for a deliberate release (e.g. gate close-out
+    with the owner's approval); ordinary callers must not set it.
+    """
+    if not force:
+        reason = unblock_refusal_reason(conn, task_id)
+        if reason in ("gate", "human_park"):
+            return False
     now = int(time.time())
     with write_txn(conn):
         resume_status = (
@@ -3667,6 +3734,33 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
             ),
         )
         return True
+
+
+def unblock_wave(
+    conn: sqlite3.Connection, task_ids: Iterable[str],
+) -> dict[str, list[dict[str, str]] | list[str]]:
+    """Release a wave of ordinary blocked work, skipping locks and human parks.
+
+    A wave is an automated/bulk action, so it must never release a card a
+    person is holding or a structural gate. The skip is decided by
+    :func:`unblock_refusal_reason` — the EVENT LOG via :func:`_park_intent`
+    plus the ``[GATE]``/``[LOCK]`` title prefix — not by ``block_kind`` alone.
+
+    Returns ``{"released": [ids], "skipped": [{"id", "reason"}]}``. The
+    reason is ``gate``, ``human_park``, ``not_found`` or ``not_blocked``.
+    """
+    released: list[str] = []
+    skipped: list[dict[str, str]] = []
+    for task_id in task_ids:
+        reason = unblock_refusal_reason(conn, task_id)
+        if reason in ("gate", "human_park"):
+            skipped.append({"id": task_id, "reason": reason})
+            continue
+        if unblock_task(conn, task_id):
+            released.append(task_id)
+        else:
+            skipped.append({"id": task_id, "reason": reason or "not_blocked"})
+    return {"released": released, "skipped": skipped}
 
 
 def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
