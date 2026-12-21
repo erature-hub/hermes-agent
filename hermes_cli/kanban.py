@@ -1041,9 +1041,21 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
     author = _profile_author() if reason else None
     suffix = f": {reason}" if reason else ""
     with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(conn, tid))
-        return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{suffix}",
-                           lambda tid: f"cannot unblock {tid} (not blocked/scheduled?)")
+        force = bool(getattr(args, "force", False))
+        op = _commented(
+            conn, reason, author, "UNBLOCK",
+            lambda tid: kb.unblock_task(conn, tid, force=force),
+        )
+        def refused(tid: str) -> str:
+            why = kb.unblock_refusal_reason(conn, tid)
+            if why == "gate":
+                return (f"cannot unblock {tid} (structural [GATE]/[LOCK] card; "
+                        f"--force requires operator approval)")
+            if why == "human_park":
+                return (f"cannot unblock {tid} (human-parked; "
+                        f"--force requires operator approval)")
+            return f"cannot unblock {tid} (not blocked/scheduled?)"
+        return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{suffix}", refused)
 
 
 def _cmd_request_review(args: argparse.Namespace) -> int:

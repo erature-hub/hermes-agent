@@ -582,13 +582,20 @@ _RUNNING_DIRECT_MSG = "Cannot set status to 'running' directly; use the dispatch
 _SCHEDULABLE_STATUSES = frozenset({"todo", "ready", "running", "blocked"})
 
 
-def _drag_to(conn, task_id: str, s: str) -> bool:
+def _drag_to(
+    conn, task_id: str, s: str, *, force_unblock: bool = False,
+) -> bool:
     """Drag-drop into ready/todo/triage: blocked/scheduled -> ready re-opens via ``unblock_task``;
     leaving ``review`` goes through ``reopen_review_task`` (stale-run recovery, parent re-gate,
-    ``review_reopened`` event) instead of a raw write; ``triage`` needs no current-state query."""
+    ``review_reopened`` event) instead of a raw write; ``triage`` needs no current-state query.
+
+    ``force_unblock`` is True only for a single, explicit operator drag. The
+    bulk status path leaves it False so a wave cannot release a human-parked
+    or structural gate card.
+    """
     current = kanban_db.get_task(conn, task_id) if s != "triage" else None
     if s == "ready" and current and current.status in ("blocked", "scheduled"):
-        return kanban_db.unblock_task(conn, task_id)
+        return kanban_db.unblock_task(conn, task_id, force=force_unblock)
     if current is not None and current.status == "review":
         return kanban_db.reopen_review_task(conn, task_id)
     return _set_status_direct(conn, task_id, s)
@@ -604,16 +611,23 @@ _STATUS_HANDLERS: dict[str, Any] = {
     "scheduled": lambda conn, tid, p: kanban_db.schedule_task(conn, tid, reason=getattr(p, "block_reason", None)),
     "review": lambda conn, tid, p: kanban_db.request_review(
         conn, tid, summary=p.summary, metadata=p.metadata, reviewer=(p.assignee or None), force=True),
-    "ready": lambda conn, tid, p: _drag_to(conn, tid, "ready"),
-    "todo": lambda conn, tid, p: _drag_to(conn, tid, "todo"),
     "triage": lambda conn, tid, p: _drag_to(conn, tid, "triage")}
 
 
-def _apply_status(conn, task_id: str, s: str, p, unknown_detail: str) -> bool:
+def _apply_status(
+    conn, task_id: str, s: str, p, unknown_detail: str, *,
+    force_unblock: bool = False,
+) -> bool:
     """Dispatch a status verb; raises ``_StatusRejected`` (user-facing message)
-    for ``running`` or an unknown status (``unknown_detail``)."""
+    for ``running`` or an unknown status (``unknown_detail``).
+
+    ``ready``/``todo`` go through :func:`_drag_to`; ``force_unblock`` is only
+    True for a single explicit operator drag, never for a bulk wave.
+    """
     if s == "running":
         raise _StatusRejected(_RUNNING_DIRECT_MSG)
+    if s in ("ready", "todo"):
+        return _drag_to(conn, task_id, s, force_unblock=force_unblock)
     handler = _STATUS_HANDLERS.get(s)
     if handler is None:
         raise _StatusRejected(unknown_detail)
@@ -649,7 +663,10 @@ def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_d
         ok = kanban_db.archive_task(conn, task_id)
     else:
         with _map_errors(400, _StatusRejected, ValueError):
-            ok = _apply_status(conn, task_id, s, payload, f"unknown status: {s}")
+            ok = _apply_status(
+                conn, task_id, s, payload, f"unknown status: {s}",
+                force_unblock=True,
+            )
         if s == "review" and ok and review_assignee_deferred and not payload.assignee:
             ok = kanban_db.assign_task(conn, task_id, None)
     if ok:

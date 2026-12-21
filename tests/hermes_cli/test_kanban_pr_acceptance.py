@@ -119,7 +119,7 @@ def test_acceptance_receipts_and_terminal_write_share_run_ownership(github):
             def reclaim():
                 with connect() as rival:
                     assert kb.block_task(rival, tid, reason="Reassigned during acceptance")
-                    assert kb.unblock_task(rival, tid)
+                    assert kb.unblock_task(rival, tid, force=True)
                     github["replacement"] = kb.claim_task(rival, tid).current_run_id
             github.update(conclusion=conclusion, race=reclaim)
             assert not kb.complete_task(conn, tid, result="done", expected_run_id=run_id,

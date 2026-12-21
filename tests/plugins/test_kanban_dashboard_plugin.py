@@ -592,25 +592,43 @@ def test_bulk_status_ready(client):
     a = client.post("/api/plugins/kanban/tasks", json={"title": "a"}).json()["task"]
     b = client.post("/api/plugins/kanban/tasks", json={"title": "b"}).json()["task"]
     c2 = client.post("/api/plugins/kanban/tasks", json={"title": "c"}).json()["task"]
-    # Parent-less tasks land in "ready" already; push them to blocked first.
-    for tid in (a["id"], b["id"], c2["id"]):
-        client.patch(
-            f"/api/plugins/kanban/tasks/{tid}",
-            json={"status": "blocked", "block_reason": "wait"},
+    # Parent-less tasks land in "ready" already. Model ordinary crash-parked
+    # work: status blocked with NO blocked event (the breaker's shape).
+    with kbc.connect() as conn:
+        for tid in (a["id"], b["id"], c2["id"]):
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', block_kind = NULL WHERE id = ?",
+                (tid,),
+            )
+        conn.commit()
+        parked = kb.create_task(conn, title="parked", assignee="worker")
+        assert kb.block_task(conn, parked, reason="wait", kind="needs_input")
+        gate = kb.create_task(
+            conn, title="[GATE] release lock", assignee="sentinel",
+            initial_status="blocked",
         )
+        conn.commit()
 
     response = client.post(
         "/api/plugins/kanban/tasks/bulk",
-        json={"ids": [a["id"], b["id"], c2["id"]], "status": "ready"},
+        json={"ids": [a["id"], b["id"], c2["id"], parked, gate], "status": "ready"},
     )
     assert response.status_code == 200
-    results = response.json()["results"]
-    assert all(item["ok"] for item in results)
-    # All three are now ready.
+    results = {item["id"]: item for item in response.json()["results"]}
+    assert all(results[tid]["ok"] for tid in (a["id"], b["id"], c2["id"]))
+    assert results[parked]["ok"] is False
+    assert results[gate]["ok"] is False
+
     board = client.get("/api/plugins/kanban/board").json()
     ready = next(col for col in board["columns"] if col["name"] == "ready")
     ids = {task["id"] for task in ready["tasks"]}
     assert {a["id"], b["id"], c2["id"]}.issubset(ids)
+    assert parked not in ids
+    assert gate not in ids
+
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, parked).status == "blocked"
+        assert kb.get_task(conn, gate).status == "blocked"
 
 def test_bulk_review_assignment_preserves_implementer_provenance(client):
     tasks = [
