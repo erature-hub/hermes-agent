@@ -20,6 +20,7 @@ from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
+from hermes_cli import kanban_board_landing
 from hermes_cli.kanban_db_project_link import same_dir_workspace
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
@@ -1171,7 +1172,11 @@ def _handle_create(args: dict, **kw) -> str:
         landed = _fields(kb.get_task(conn, new_tid), _CREATED_FIELDS)
         wait = [e for e in kb.list_events(conn, new_tid) if e.kind == "dependency_wait"]
         gate = {"gated": True, "gated_by": wait[-1].payload["parent"]} if wait else {"gated": False}
-        return _ok(task_id=new_tid, **landed, **gate,
+        # Report the board the card ACTUALLY landed on, read back through a second
+        # handle (hermes_cli/kanban_board_landing.py): inside a worker the board pin
+        # wins over ``board=``, and an unqualified success is how that lands silently.
+        return _ok(task_id=new_tid, **landed,
+                   **kanban_board_landing.describe_landing(args.get("board"), new_tid), **gate,
                    subscribed=_maybe_auto_subscribe(conn, new_tid))
 
 
