@@ -7,6 +7,7 @@ import importlib.util
 import json
 import sqlite3
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -348,6 +349,121 @@ def test_import_board_preserves_contract_and_parks_non_conforming_ready_cards(bo
         assert kb.get_task(conn, bad).status == "triage"
         assert kb.get_task(conn, good).status == "ready"
         assert len(_events(conn, bad, "contract_refused")) == 1
+
+
+def _repack_board_archive(src_archive: Path, tmp_path: Path, name: str, board_json: bytes | None) -> Path:
+    from hermes_cli.archive_safe import safe_extract_targz
+
+    stage = tmp_path / f"stage-{name}"
+    safe_extract_targz(src_archive, stage)
+    board_root = stage / "contracted"
+    meta_path = board_root / "board.json"
+    if board_json is None:
+        meta_path.unlink(missing_ok=True)
+    else:
+        meta_path.write_bytes(board_json)
+    out = tmp_path / f"{name}.tar.gz"
+    with tarfile.open(out, "w:gz") as tf:
+        tf.add(board_root, arcname="contracted")
+    return out
+
+
+@pytest.mark.parametrize(
+    "case,payload,match",
+    [
+        ("corrupt-json", b"{not json", "invalid or unreadable"),
+        ("invalid-utf8", b"\xff\xfe", "invalid or unreadable"),
+        ("array-json", b"[]", "JSON object"),
+        ("string-json", b'"typed-card/v1"', "JSON object"),
+        ("null-json", b"null", "JSON object"),
+    ],
+)
+def test_import_board_fails_closed_on_corrupt_or_non_dict_board_json(board_env, tmp_path, case, payload, match):
+    with kbc.connect_closing(board="contracted") as conn:
+        _make_task_in_status(conn, title="bad-import", body=BAD_BODY, status="ready")
+
+    src = tmp_path / "contracted.tar.gz"
+    kt_transfer.export_board("contracted", str(src))
+    bad_archive = _repack_board_archive(src, tmp_path, case, payload)
+    target = f"bad-{case}"
+
+    with pytest.raises(ValueError, match=match):
+        kt_transfer.import_board(str(bad_archive), target)
+
+    assert not kb.board_dir(target).exists()
+    assert not kb.kanban_db_path(target).exists()
+
+
+def test_import_board_rejects_unreadable_and_non_file_board_json(board_env, tmp_path, monkeypatch):
+    with kbc.connect_closing(board="contracted") as conn:
+        _make_task_in_status(conn, title="bad-import", body=BAD_BODY, status="ready")
+
+    src = tmp_path / "contracted.tar.gz"
+    kt_transfer.export_board("contracted", str(src))
+    orig_read_text = Path.read_text
+
+    def _deny_board_json(self, *args, **kwargs):
+        if self.name == "board.json":
+            raise PermissionError("permission denied")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _deny_board_json)
+    with pytest.raises(ValueError, match="invalid or unreadable"):
+        kt_transfer.import_board(str(src), "unreadable-copy")
+
+    assert not kb.board_dir("unreadable-copy").exists()
+    monkeypatch.undo()
+
+    not_a_file = tmp_path / "board.json"
+    not_a_file.mkdir()
+    with pytest.raises(ValueError, match="not a regular file"):
+        kt_transfer._read_board_metadata(not_a_file)
+
+
+def test_import_board_tolerates_missing_board_json(board_env, tmp_path):
+    with kbc.connect_closing(board="contracted") as conn:
+        tid = _make_task_in_status(conn, title="no-meta", body=BAD_BODY, status="ready")
+
+    src = tmp_path / "contracted.tar.gz"
+    kt_transfer.export_board("contracted", str(src))
+    no_meta_archive = _repack_board_archive(src, tmp_path, "missing-board-json", None)
+
+    res = kt_transfer.import_board(str(no_meta_archive), "missing-meta-copy")
+    assert res["board"] == "missing-meta-copy"
+    assert res["contract_parked"] == 0
+    assert kb.read_board_metadata("missing-meta-copy")["card_contract"] is None
+    with kbc.connect_closing(board="missing-meta-copy") as conn:
+        assert kb.get_task(conn, tid).status == "ready"
+
+
+@pytest.mark.parametrize(
+    "case,bad_contract,match",
+    [
+        ("unknown-str", "bogus/v99", "bogus/v99"),
+        ("unknown-obj", {"version": "bogus/v99"}, "bogus/v99"),
+        ("bad-strict", {"version": "typed-card/v1", "strict": "yes"}, "strict"),
+        ("bad-type", 123, "got int"),
+    ],
+)
+def test_import_board_validates_contract_before_creating_board_dir(board_env, tmp_path, case, bad_contract, match):
+    with kbc.connect_closing(board="contracted") as conn:
+        tid = _make_task_in_status(conn, title="has-att", body=BAD_BODY, status="ready")
+        kb.store_attachment_bytes(conn, tid, "notes.txt", b"hello", board="contracted")
+
+    src = tmp_path / "contracted.tar.gz"
+    kt_transfer.export_board("contracted", str(src))
+    payload = json.dumps({"slug": "contracted", "name": "Contracted", "card_contract": bad_contract}).encode("utf-8")
+    bad_archive = _repack_board_archive(src, tmp_path, f"invalid-{case}", payload)
+    target = f"orphan-{case}"
+
+    with pytest.raises(ValueError, match=match):
+        kt_transfer.import_board(str(bad_archive), target)
+
+    board_root = kb.board_dir(target)
+    assert not board_root.exists()
+    assert not kb.kanban_db_path(target).exists()
+    assert not (board_root / "board.json").exists()
+    assert not (board_root / "attachments").exists()
 
 
 def test_no_contract_board_keeps_existing_behaviour_and_event_shapes(board_env):

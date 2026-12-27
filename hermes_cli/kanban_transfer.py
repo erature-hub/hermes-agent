@@ -33,6 +33,7 @@ from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli.kanban_card_contract import validate_contract_spec
 from hermes_cli.archive_safe import (
     archive_root_dirs,
     copy_regular_files,
@@ -219,12 +220,25 @@ def _read_manifest(root: Path) -> dict[str, Any]:
 
 
 def _read_board_metadata(path: Path) -> dict[str, Any]:
-    """Read an archive's ``board.json``, tolerating a missing/broken file."""
+    """Read an archive's ``board.json``; only a missing file defaults to ``{}``.
+
+    A present but unreadable, malformed, or non-object ``board.json`` fails
+    closed with ``ValueError`` so a corrupt archive cannot silently drop
+    ``card_contract`` during import.
+    """
+    if not path.exists() and not path.is_symlink():
+        return {}
+    if not path.is_file():
+        raise ValueError("archive board.json is not a regular file")
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return raw if isinstance(raw, dict) else {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"archive board.json is invalid or unreadable: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"archive board.json must be a JSON object, got {type(raw).__name__}"
+        )
+    return raw
 
 
 def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[str, int], list[str]]:
@@ -344,6 +358,9 @@ def import_board(
         target = _available_slug(requested)
 
         staged_meta = _read_board_metadata(extracted / "board.json")
+        # Validate card_contract before touching board_dir(target) so an
+        # invalid spec never leaves an orphan kanban.db without board.json.
+        validated_contract = validate_contract_spec(staged_meta.get("card_contract"))
 
         board_root = kb.board_dir(target)
         board_root.mkdir(parents=True, exist_ok=True)
@@ -363,8 +380,8 @@ def import_board(
         "color": str(staged_meta.get("color") or ""),
         "archived": False,
     }
-    if "card_contract" in staged_meta and staged_meta["card_contract"] is not None:
-        meta_kwargs["card_contract"] = staged_meta["card_contract"]
+    if validated_contract is not None:
+        meta_kwargs["card_contract"] = validated_contract
     kb.write_board_metadata(target, **meta_kwargs)
     # Bring the imported schema up to this install's version before the
     # relocation pass writes to it.
