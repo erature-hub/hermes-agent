@@ -6,6 +6,7 @@ Filesystem-only, so every action works before ``kanban init`` and must ignore th
 from __future__ import annotations
 
 import argparse
+import json
 from typing import Optional
 
 from hermes_cli import kanban_db as kb
@@ -160,6 +161,29 @@ def _cmd_boards_set_default_workdir(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_boards_set_contract(args: argparse.Namespace) -> int:
+    normed, rc = _board_slug_arg(args, "set-contract", must_exist=True)
+    if rc:
+        return rc
+    raw = args.contract
+    parsed = None if raw is None or not str(raw).strip() else str(raw).strip()
+    if isinstance(parsed, str) and parsed.startswith("{"):
+        try:
+            parsed = json.loads(parsed)
+        except json.JSONDecodeError as exc:
+            return _err(f"kanban boards set-contract: invalid JSON: {exc}", 2)
+    try:
+        meta = kb.write_board_metadata(normed, card_contract=parsed or "")
+    except ValueError as exc:
+        return _err(f"kanban boards set-contract: {exc}", 2)
+    new_val = meta.get("card_contract")
+    if new_val:
+        print(f"Board {normed!r} card contract set to {json.dumps(new_val)}.")
+    else:
+        print(f"Board {normed!r} card contract cleared.")
+    return 0
+
+
 def _cmd_boards_export(args: argparse.Namespace) -> int:
     from hermes_cli import kanban_transfer
     from hermes_cli.sizefmt import format_bytes
@@ -214,6 +238,7 @@ _BOARD_HANDLERS = {
     "show": _cmd_boards_show, "current": _cmd_boards_show,
     "rename": _cmd_boards_rename,
     "set-default-workdir": _cmd_boards_set_default_workdir,
+    "set-contract": _cmd_boards_set_contract,
     "export": _cmd_boards_export,
     "import": _cmd_boards_import,
 }

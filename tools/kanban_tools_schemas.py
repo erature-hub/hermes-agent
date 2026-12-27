@@ -328,6 +328,22 @@ KANBAN_COMMENT_SCHEMA = _schema(
     ["task_id", "body"],
 )
 
+KANBAN_EDIT_SCHEMA = _schema(
+    "kanban_edit",
+    (
+        "Update a task's title and/or body with an audited ``task_updated`` "
+        "event carrying the new body's SHA-256 digest. Dispatched workers may "
+        "edit only their own task (e.g. to conform its body to the board's "
+        "card contract); orchestrators may edit any task."
+    ),
+    {
+        "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
+        "title": _prop("string", "Replacement task title (must be non-blank if provided)."),
+        "body": _prop("string", "Replacement markdown task body."),
+    },
+    [],
+)
+
 KANBAN_ATTACH_SCHEMA = _schema(
     "kanban_attach",
     (

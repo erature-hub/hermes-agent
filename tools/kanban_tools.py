@@ -24,9 +24,10 @@ from hermes_cli.kanban_db_project_link import same_dir_workspace
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
-    KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
-    KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA,
-    KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
+    KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_EDIT_SCHEMA, KANBAN_HEARTBEAT_SCHEMA,
+    KANBAN_LINK_SCHEMA, KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA,
+    KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA,
+    KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
 
 logger = logging.getLogger(__name__)
 
@@ -989,6 +990,34 @@ def _handle_comment(args: dict, **kw) -> str:
         return _ok(task_id=tid, comment_id=cid)
 
 
+@_kanban_handler("kanban_edit")
+def _handle_edit(args: dict, **kw) -> str:
+    """Update a task's title and/or body with an audited ``task_updated`` event."""
+    tid = _worker_guard("kanban_edit", args)
+    raw_title = args.get("title")
+    raw_body = args.get("body")
+    _check(raw_title is not None or raw_body is not None, "provide at least one of: title, body")
+    title: Optional[str] = None
+    if raw_title is not None:
+        _check(isinstance(raw_title, str) and raw_title.strip(), "title must be a non-blank string")
+        title = _redact(raw_title.strip())
+    body: Optional[str] = None
+    if raw_body is not None:
+        _check(isinstance(raw_body, str), "body must be a string")
+        body = _redact(raw_body) if raw_body else ""
+    actor = _persisted_identity()
+    with _board(args.get("board")) as (kb, conn):
+        ok = kb.edit_task(
+            conn, tid, title=title, body=body, board=args.get("board"), actor=actor,
+        )
+        _check(ok, f"could not edit {tid} (unknown id)")
+        fields = [f for f, v in (("title", title), ("body", body)) if v is not None]
+        extra: dict[str, Any] = {"fields": fields}
+        if body is not None:
+            extra["body_digest"] = kb.body_digest(body)
+        return _ok(task_id=tid, **extra)
+
+
 def _store_attachment(board, tid, filename, data, content_type) -> str:
     """Store via ``kanban_db.store_attachment_bytes`` (shared size cap, per-task
     dir, metadata row) so agent, dashboard, and CLI surfaces stay in lockstep."""
@@ -1323,6 +1352,7 @@ _TOOLS = (
     ("kanban_request_changes", KANBAN_REQUEST_CHANGES_SCHEMA, _handle_request_changes, "↩"),
     ("kanban_heartbeat", KANBAN_HEARTBEAT_SCHEMA, _handle_heartbeat, "💓"),
     ("kanban_comment", KANBAN_COMMENT_SCHEMA, _handle_comment, "💬"),
+    ("kanban_edit", KANBAN_EDIT_SCHEMA, _handle_edit, "✏"),
     ("kanban_attach", KANBAN_ATTACH_SCHEMA, _handle_attach, "📎"),
     ("kanban_attach_url", KANBAN_ATTACH_URL_SCHEMA, _handle_attach_url, "📎"),
     ("kanban_attachments", KANBAN_ATTACHMENTS_SCHEMA, _handle_attachments, "📎"),

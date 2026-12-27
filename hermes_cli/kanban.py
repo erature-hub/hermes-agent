@@ -216,7 +216,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
     "create", "new", "rm", "remove", "delete", "switch", "use", "rename",
-    "set-default-workdir", "import",
+    "set-default-workdir", "set-contract", "import",
 })
 
 
@@ -962,6 +962,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         ok = kb.edit_task(
             conn, args.task_id, title=title, body=body, priority=priority,
             result=result, summary=summary, metadata=metadata,
+            actor=_profile_author(),
         )
     return _ok_or_err(
         ok,
@@ -1112,9 +1113,18 @@ def _cmd_promote(args: argparse.Namespace) -> int:
     results: list[dict[str, object]] = []
     with kbc.connect_closing() as conn:
         for tid in ids:
-            ok, err = kb.promote_task(conn, tid, actor=author, reason=reason, dry_run=dry_run)
-            results.append({"task_id": tid, "promoted": ok, "dry_run": dry_run,
-                            "reason": reason, "error": err})
+            refusal_out: dict[str, object] = {}
+            ok, err = kb.promote_task(
+                conn, tid, actor=author, reason=reason, dry_run=dry_run,
+                refusal_out=refusal_out,
+            )
+            entry: dict[str, object] = {
+                "task_id": tid, "promoted": ok, "dry_run": dry_run,
+                "reason": reason, "error": err,
+            }
+            if refusal_out:
+                entry["refusal"] = refusal_out
+            results.append(entry)
 
     failed = [r for r in results if not r["promoted"]]
     if getattr(args, "json", False):

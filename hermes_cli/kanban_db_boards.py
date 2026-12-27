@@ -16,6 +16,11 @@ from typing import Optional
 from pathlib import Path
 
 
+from hermes_cli.kanban_card_contract import validate_contract_spec
+
+_UNSET: Any = object()
+
+
 def _dir_holds_board(d: Path) -> bool:
     # ``board.json`` is the identity marker: archive/hard-delete both leave the
     # directory without it, and a stale ``connect(board=slug)`` used to leave a
@@ -48,6 +53,7 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
         "default_workdir": None,
         # Project scope: new tasks inherit it (deterministic worktree + branch).
         "project_id": None,
+        "card_contract": None,
         "created_at": None,
         "archived": False,
     }
@@ -70,10 +76,12 @@ def write_board_metadata(
     board: Optional[str], *, name: Optional[str] = None, description: Optional[str] = None,
     icon: Optional[str] = None, color: Optional[str] = None, archived: Optional[bool] = None,
     default_workdir: Optional[str] = None, project_id: Optional[str] = None,
+    card_contract: Any = _UNSET,
 ) -> dict:
     """Create/update ``board.json``; unmentioned fields are preserved, ``created_at``
     set on first write. ``project_id``/``default_workdir``: ``None`` = unchanged,
-    "" = clear (``project_id`` is not validated here)."""
+    "" = clear (``project_id`` is not validated here). ``card_contract``: omitted =
+    unchanged; ``None``/``False``/"" = clear; string/dict = validated and persisted."""
     _kb._assert_not_delegated_child_mutation()
     slug = _kb._slug_or_default(board)
     meta = read_board_metadata(slug)
@@ -89,6 +97,8 @@ def write_board_metadata(
     for key, value in (("default_workdir", default_workdir), ("project_id", project_id)):
         if value is not None:
             meta[key] = str(value) if value else None
+    if card_contract is not _UNSET:
+        meta["card_contract"] = validate_contract_spec(card_contract)
     if not meta.get("created_at"):
         meta["created_at"] = int(time.time())
     path = board_metadata_path(slug)

@@ -122,6 +122,11 @@ _BOARD_SPECS = [
         _SLUG,
         _arg("path", nargs="?", help="Absolute path to use as default workdir. Omit to clear."),
     ], help="Set the default workspace path for tasks on a board"),
+    _cmd("set-contract", [
+        _SLUG,
+        _arg("contract", nargs="?",
+             help="Contract preset (e.g. typed-card/v1) or JSON object. Omit to clear."),
+    ], help="Set or clear the per-board card contract enforced on entry to ready"),
     _cmd("export", [
         _arg("slug", nargs="?", help="Board to export (default: the current board)"),
         _arg("-o", "--output", help="Archive path (default: ./<slug>.tar.gz)"),
