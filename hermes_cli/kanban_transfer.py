@@ -33,6 +33,7 @@ from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli.kanban_card_contract import validate_contract_spec
 from hermes_cli.archive_safe import (
     archive_root_dirs,
     copy_regular_files,
@@ -219,12 +220,25 @@ def _read_manifest(root: Path) -> dict[str, Any]:
 
 
 def _read_board_metadata(path: Path) -> dict[str, Any]:
-    """Read an archive's ``board.json``, tolerating a missing/broken file."""
+    """Read an archive's ``board.json``; only a missing file defaults to ``{}``.
+
+    A present but unreadable, malformed, or non-object ``board.json`` fails
+    closed with ``ValueError`` so a corrupt archive cannot silently drop
+    ``card_contract`` during import.
+    """
+    if not path.exists() and not path.is_symlink():
+        return {}
+    if not path.is_file():
+        raise ValueError("archive board.json is not a regular file")
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return raw if isinstance(raw, dict) else {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"archive board.json is invalid or unreadable: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"archive board.json must be a JSON object, got {type(raw).__name__}"
+        )
+    return raw
 
 
 def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[str, int], list[str]]:
@@ -240,8 +254,10 @@ def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[s
     * Runtime state is scrubbed again (untrusted input, one UPDATE).
     """
     warnings: list[str] = []
+    contract_refusals: list[dict[str, Any]] = []
     now = int(time.time())
     attachments_dir = kb.attachments_root(slug)
+    contract_spec = kb._board_contract_spec(conn)
 
     with kb.write_txn(conn):
         _scrub_local_state(conn)
@@ -274,14 +290,36 @@ def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[s
                 f"worktree on the exporting machine and needs to be pointed somewhere on this one"
             )
 
+        contract_parked: list[str] = []
+        if contract_spec is not None:
+            for row in conn.execute(
+                "SELECT id, title, body FROM tasks WHERE status = 'ready'"
+            ).fetchall():
+                verdict = kb.evaluate_card(row["title"], row["body"], contract_spec)
+                if not verdict.passed:
+                    conn.execute("UPDATE tasks SET status = 'triage' WHERE id = ?", (row["id"],))
+                    kb.record_contract_refusal_dedup(
+                        conn, row["id"], verdict, writer="import_board", now=now,
+                    )
+                    refusal = verdict.to_refusal_dict(writer="import_board", task_id=row["id"])
+                    contract_refusals.append(refusal)
+                    contract_parked.append(row["id"])
+                    warnings.append(f"task {row['id']} moved to triage — {refusal['message']}")
+
+        all_parked = set(parked) | set(contract_parked)
         for row in conn.execute("SELECT id FROM tasks").fetchall():
             conn.execute(
                 "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
                 "VALUES (?, NULL, 'imported', ?, ?)",
-                (row["id"], json.dumps({"board": slug, "parked": row["id"] in parked}, ensure_ascii=False), now),
+                (row["id"], json.dumps({"board": slug, "parked": row["id"] in all_parked}, ensure_ascii=False), now),
             )
 
-    return {"attachments": rehomed, "parked": len(parked)}, warnings
+    return {
+        "attachments": rehomed,
+        "parked": len(all_parked),
+        "contract_parked": len(contract_parked),
+        "contract_refusals": contract_refusals,
+    }, warnings
 
 
 def import_board(
@@ -320,6 +358,9 @@ def import_board(
         target = _available_slug(requested)
 
         staged_meta = _read_board_metadata(extracted / "board.json")
+        # Validate card_contract before touching board_dir(target) so an
+        # invalid spec never leaves an orphan kanban.db without board.json.
+        validated_contract = validate_contract_spec(staged_meta.get("card_contract"))
 
         board_root = kb.board_dir(target)
         board_root.mkdir(parents=True, exist_ok=True)
@@ -332,14 +373,16 @@ def import_board(
     # Rewritten rather than moved across: the archive's copy names a slug
     # and a workdir that belong to the exporting machine.
     name = str(staged_meta.get("name") or manifest.get("board_name") or target)
-    kb.write_board_metadata(
-        target,
-        name=name,
-        description=str(staged_meta.get("description") or ""),
-        icon=str(staged_meta.get("icon") or ""),
-        color=str(staged_meta.get("color") or ""),
-        archived=False,
-    )
+    meta_kwargs: dict[str, Any] = {
+        "name": name,
+        "description": str(staged_meta.get("description") or ""),
+        "icon": str(staged_meta.get("icon") or ""),
+        "color": str(staged_meta.get("color") or ""),
+        "archived": False,
+    }
+    if validated_contract is not None:
+        meta_kwargs["card_contract"] = validated_contract
+    kb.write_board_metadata(target, **meta_kwargs)
     # Bring the imported schema up to this install's version before the
     # relocation pass writes to it.
     kb.init_db(board=target)
@@ -366,6 +409,8 @@ def import_board(
         "counts": counts,
         "attachments_restored": stats["attachments"],
         "tasks_parked": stats["parked"],
+        "contract_parked": stats["contract_parked"],
+        "contract_refusals": stats["contract_refusals"],
         "warnings": warnings,
         "activated": bool(activate),
     }

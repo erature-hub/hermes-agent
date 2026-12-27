@@ -436,9 +436,14 @@ class CreateTaskBody(BaseModel):
 
 @router.post("/tasks")
 def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
-    with _board_conn(board) as (board, conn), _value_error_400():
-        # CreateTaskBody field names match create_task's keyword parameters.
-        task_id = kanban_db.create_task(conn, created_by="dashboard", board=board, **payload.model_dump())
+    with _board_conn(board) as (board, conn):
+        try:
+            # CreateTaskBody field names match create_task's keyword parameters.
+            task_id = kanban_db.create_task(conn, created_by="dashboard", board=board, **payload.model_dump())
+        except kanban_db.CardContractError as exc:
+            raise HTTPException(status_code=409, detail=exc.to_refusal_dict())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         task = kanban_db.get_task(conn, task_id)
         body: dict[str, Any] = {"task": _task_dict(
             task, current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id)
@@ -648,8 +653,12 @@ def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_d
     if s == "archived":
         ok = kanban_db.archive_task(conn, task_id)
     else:
-        with _map_errors(400, _StatusRejected, ValueError):
+        try:
             ok = _apply_status(conn, task_id, s, payload, f"unknown status: {s}")
+        except kanban_db.CardContractError as exc:
+            raise HTTPException(status_code=409, detail=exc.to_refusal_dict())
+        except (_StatusRejected, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         if s == "review" and ok and review_assignee_deferred and not payload.assignee:
             ok = kanban_db.assign_task(conn, task_id, None)
     if ok:
@@ -715,8 +724,16 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
         conn.execute(
             "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'edited', NULL, ?)",
             (task_id, int(time.time())))
+        changed = [f for f in ("title", "body") if getattr(payload, f) is not None]
+        if changed:
+            updated_payload: dict[str, Any] = {"fields": changed, "actor": "dashboard"}
+            if payload.body is not None:
+                updated_payload["body_digest"] = kanban_db.body_digest(payload.body)
+            conn.execute(
+                "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'task_updated', ?, ?)",
+                (task_id, json.dumps(updated_payload, ensure_ascii=False), int(time.time())))
     kanban_db.notify_task_updated(
-        conn, task_id, [f for f in ("title", "body") if getattr(payload, f) is not None], board=board)
+        conn, task_id, changed, board=board)
 
 
 @router.patch("/tasks/{task_id}")
@@ -775,9 +792,11 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
     so attempt history isn't orphaned; the worker is killed only AFTER the txn commits."""
     terminations: list[tuple[Optional[int], Optional[str], Optional[int]]] = []
     effective_status = new_status
+    contract_spec = kanban_db._board_contract_spec(conn)
     with kanban_db.write_txn(conn):
         prev = conn.execute(
-            "SELECT status, current_run_id, worker_pid, claim_lock, worker_started_at FROM tasks WHERE id = ?",
+            "SELECT status, title, body, current_run_id, worker_pid, claim_lock, worker_started_at "
+            "FROM tasks WHERE id = ?",
             (task_id,)).fetchone()
         if prev is None:
             return False
@@ -789,6 +808,14 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
         # dispatcher spawns a child whose upstream work hasn't completed.
         if effective_status == "ready" and not kanban_db._parents_satisfied(conn, task_id):
             return False
+        contract_verdict = (
+            kanban_db._enforce_card_contract(
+                conn, prev["title"], prev["body"],
+                writer="status_direct", task_id=task_id, spec=contract_spec,
+            )
+            if effective_status == "ready" and contract_spec is not None
+            else None
+        )
         was_running = prev["status"] == "running"
         reopening_satisfied_parent = prev["status"] in {"done", "archived"} and effective_status not in {"done", "archived"}
         cur = conn.execute(
@@ -806,9 +833,12 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
                 conn, task_id, outcome="reclaimed", status="reclaimed",
                 summary=f"status changed to {effective_status} (dashboard/direct)")
             terminations.append((prev["worker_pid"], prev["claim_lock"], prev["worker_started_at"]))
+        status_payload: dict[str, Any] = {"status": effective_status, "requested_status": new_status}
+        if contract_verdict is not None:
+            status_payload["contract"] = contract_verdict.event_payload()
         conn.execute(
             "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, 'status', ?, ?)",
-            (task_id, run_id, json.dumps({"status": effective_status, "requested_status": new_status}), int(time.time())))
+            (task_id, run_id, json.dumps(status_payload), int(time.time())))
         if reopening_satisfied_parent:
             # Domain-layer invalidation composes via a savepoint inside our txn and hands
             # back worker terminations to perform post-commit.
@@ -864,8 +894,11 @@ def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str],
         entry.update(ok=False, error="archive refused")
     if payload.status is not None and not payload.archive:
         s = payload.status
-        if not _apply_status(conn, tid, s, payload, f"unknown status {s!r}"):
-            entry.update(ok=False, error=_status_refusal(conn, tid, s) or f"transition to {s!r} refused")
+        try:
+            if not _apply_status(conn, tid, s, payload, f"unknown status {s!r}"):
+                entry.update(ok=False, error=_status_refusal(conn, tid, s) or f"transition to {s!r} refused")
+        except kanban_db.CardContractError as exc:
+            entry.update(ok=False, error=str(exc), refusal=exc.to_refusal_dict())
     if payload.assignee is not None:
         try:
             ok = (kanban_db.reassign_task(conn, tid, payload.assignee or None, reclaim_first=True) if payload.reclaim_first
