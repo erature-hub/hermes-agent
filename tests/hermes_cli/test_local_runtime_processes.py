@@ -172,9 +172,52 @@ def test_failed_setup_never_runs_child_and_releases_handles(tmp_path, monkeypatc
 
         monkeypatch.setattr(ctypes, 'WinDLL', failed_config_dll)
 
+    def _thread_suspend_counts(pid):
+        TH32CS_SNAPTHREAD = 0x00000004
+        THREAD_SUSPEND_RESUME = 0x0002
+
+        class THREADENTRY32(ctypes.Structure):
+            _fields_ = [
+                ('dwSize', wintypes.DWORD),
+                ('cntUsage', wintypes.DWORD),
+                ('th32ThreadID', wintypes.DWORD),
+                ('th32OwnerProcessID', wintypes.DWORD),
+                ('tpBasePri', ctypes.c_long),
+                ('tpDeltaPri', ctypes.c_long),
+                ('dwFlags', wintypes.DWORD),
+            ]
+
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+        if snap == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            entry = THREADENTRY32()
+            entry.dwSize = ctypes.sizeof(entry)
+            counts = []
+            ok = k32.Thread32First(snap, ctypes.byref(entry))
+            while ok:
+                if entry.th32OwnerProcessID == pid:
+                    thread_h = k32.OpenThread(THREAD_SUSPEND_RESUME, False, entry.th32ThreadID)
+                    if thread_h:
+                        try:
+                            prev = k32.SuspendThread(thread_h)
+                            if prev != 0xFFFFFFFF:
+                                k32.ResumeThread(thread_h)
+                                counts.append(prev)
+                        finally:
+                            k32.CloseHandle(thread_h)
+                ok = k32.Thread32Next(snap, ctypes.byref(entry))
+            return counts
+        finally:
+            k32.CloseHandle(snap)
+
     def assign(job, proc):
         children.append(proc)
-        assert psutil.Process(proc.pid).status() == psutil.STATUS_STOPPED
+        # Check kernel suspend counts directly: psutil.Process.status() can transiently
+        # report 'running' for a freshly CREATE_SUSPENDED child on 4-core Windows ARM64.
+        suspend_counts = _thread_suspend_counts(proc.pid)
+        assert suspend_counts and all(count >= 1 for count in suspend_counts), suspend_counts
         assert not marker.exists()
         # Query the actual kernel object, not implementation source/constants.
         limits = processes._ExtendedLimits()
