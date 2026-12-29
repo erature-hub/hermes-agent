@@ -146,7 +146,7 @@ def read_advice(
     """
     path = _advice_path(board)
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8-sig")
     except (OSError, ValueError):
         return None
     try:
