@@ -847,7 +847,9 @@ def _reconcile_columns(cursor: sqlite3.Cursor, home: Path) -> None:
     for table_name, declared_cols in expected.items():
         try:
             rows = cursor.execute(f'PRAGMA table_info("{table_name}")').fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if "interrupted" in str(exc).lower():
+                raise
             continue  # Table doesn't exist yet (shouldn't happen after executescript)
         if not rows:
             continue  # PRAGMA table_info returns [] for a missing table; the DDL creates it whole
@@ -864,9 +866,9 @@ def _reconcile_columns(cursor: sqlite3.Cursor, home: Path) -> None:
                     # A sibling process won the ADD race; store is correct.
                     logger.debug("reconcile %s.%s: %s", table_name, col_name, exc)
                     continue
-                if is_sqlite_lock_error(exc):
-                    # Swallowing lock contention left the store half-reconciled ("no such
-                    # column" on every read). Re-raise so the lock-patience wrapper retries init.
+                if is_sqlite_lock_error(exc) or "interrupted" in message:
+                    # Swallowing lock contention or a budget interrupt left the store
+                    # half-reconciled or burned past the browse deadline. Re-raise.
                     raise
                 # Anything else permanently strands the store behind SCHEMA_SQL — be loud.
                 logger.warning(
@@ -1112,6 +1114,8 @@ def _init_schema(holder: StoreHolder):
             "ON messages(session_id, platform_message_id) WHERE platform_message_id IS NOT NULL"
         )
     except sqlite3.OperationalError as exc:
+        if "interrupted" in str(exc).lower():
+            raise
         logger.debug("idx_messages_platform_msg_id create skipped: %s", exc)
     _execute_ddl_skipping_settled_triggers(cursor, DEFERRED_INDEX_SQL)  # same ordering constraint (``active``)
     # A missing list-revision trigger is (re)created here; that DDL moves the schema cookie
