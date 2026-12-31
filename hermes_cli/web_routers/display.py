@@ -334,13 +334,21 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 _revoke_consent()
                 break
             checked_at = loop.time()
-            verdict = await asyncio.to_thread(
-                _bd_consent.verify_live_lease,
-                lease_id=consent_lease_id,
-                tenant_id=consent_tenant_id,
-                gateway_id=consent_gateway_id,
-                timeout_s=_bd_consent.REFRESH_TIMEOUT_S,
-            )
+            try:
+                verdict = await asyncio.to_thread(
+                    _bd_consent.verify_live_lease,
+                    lease_id=consent_lease_id,
+                    tenant_id=consent_tenant_id,
+                    gateway_id=consent_gateway_id,
+                    timeout_s=_bd_consent.REFRESH_TIMEOUT_S,
+                )
+            except Exception:  # health: allow BLE001 -- a poller that dies would freeze the lease as live
+                # The cached decision is only as good as the next poll: if this loop dies the socket
+                # would keep ``consent["live"]`` True for its whole lifetime and never revoke. Treat
+                # any escaping error as a revocation so the failure is a 4401, never a silent fail-open.
+                _log.debug("display ws: consent poller failed closed", exc_info=True)
+                _revoke_consent()
+                break
             # Never let an in-flight live=True response undo an earlier revocation.
             if consent_revoked.is_set() or not consent["live"]:
                 break

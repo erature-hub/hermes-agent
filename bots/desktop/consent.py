@@ -18,7 +18,9 @@ Neither the gateway token nor any display ticket is ever logged or returned in e
 
 from __future__ import annotations
 
+import http.client
 import json
+import logging
 import math
 import os
 import re
@@ -47,12 +49,13 @@ REFRESH_TIMEOUT_S = 0.25
 
 _MAX_RESPONSE_BYTES = 64 * 1024
 _DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
-_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
-_SAFE_REASON_RE = re.compile(r"^[a-z0-9_]{1,48}$")
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+_SAFE_REASON_RE = re.compile(r"^[a-z0-9_]{1,48}\Z")
 _CONTROL_OR_SPACE_RE = re.compile(r"[\x00-\x20\x7f]")
 
 _listeners_lock = threading.Lock()
 _listeners: list[Callable[[str, bool, str], None]] = []
+_log = logging.getLogger(__name__)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -130,8 +133,9 @@ def notify_revoked(lease_id: str, reason: str = "consent_revoked") -> None:
     for cb in listeners:
         try:
             cb(lease_id, False, safe_reason)
-        except Exception:  # a broken subscriber must not block revocation fan-out
-            pass
+        except Exception:  # health: allow BLE001 -- catch-all over an arbitrary subscriber callback;
+            # a subscriber that raises must not block revocation fan-out, and the traceback is logged.
+            _log.debug("consent listener raised during revocation", exc_info=True)
 
 
 def _validate_identifier(value: object) -> Optional[str]:
@@ -187,7 +191,13 @@ def extract_ticket_binding(
 
 
 def _read_bounded_json(stream) -> Optional[dict[str, Any]]:
-    raw = stream.read(_MAX_RESPONSE_BYTES + 1)
+    try:
+        raw = stream.read(_MAX_RESPONSE_BYTES + 1)
+    except (http.client.HTTPException, OSError, ValueError):
+        # A body truncated mid-transfer (chunked ``IncompleteRead``), a reset mid-body, or a stream
+        # the peer already closed (``ValueError`` on a closed file) is a malformed response, not a
+        # verdict: every caller maps ``None`` to a refusal.
+        return None
     if len(raw) > _MAX_RESPONSE_BYTES:
         return None
     try:
@@ -198,10 +208,9 @@ def _read_bounded_json(stream) -> Optional[dict[str, Any]]:
 
 
 def _refusal_reason_from_error_body(exc: urllib.error.HTTPError) -> str:
-    try:
-        body = _read_bounded_json(exc)
-    except Exception:
-        return "consent_not_live"
+    # ``_read_bounded_json`` is total over the failure modes of a response body (read errors,
+    # truncation, bad UTF-8/JSON), so a malformed body is a plain "not live" here.
+    body = _read_bounded_json(exc)
     if not body:
         return "consent_not_live"
     detail = body.get("detail")
@@ -320,7 +329,10 @@ def verify_live_lease(
             return ConsentVerdict(False, "consent_upstream_error")
         finally:
             exc.close()
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
+        # ``http.client.HTTPException`` (``BadStatusLine``, ``IncompleteRead``, ``LineTooLong``) is not
+        # an ``OSError``: a proxy or a half-open peer can hand back bytes that are not an HTTP status
+        # line, and its message quotes that raw wire text. Fail closed without surfacing it.
         return ConsentVerdict(False, "consent_upstream_error")
 
     if payload is None:

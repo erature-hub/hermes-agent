@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import socket
 import tempfile
 import threading
 import time
@@ -26,6 +27,7 @@ from bots.desktop import consent, lease, rfb_filter, runtime
 from hermes_cli.dashboard_auth import ws_tickets
 from hermes_cli.web_routers import display
 from tests.bot_desktop_lease import reset_lease
+from tests.waiting import async_wait_until
 
 _KEY_EVENT = b"\x04\x01\x00\x00\x00\x00\x00\x61"
 _POINTER_EVENT = b"\x05\x01\x00\x10\x00\x10"
@@ -66,7 +68,8 @@ class _FakeB2Server:
                     delay = parent.delay_s
                     override = parent.override_response
                 if delay > 0:
-                    time.sleep(delay)
+                    # The slow upstream IS the stand-in: delay_s simulates B2 trickling (or stalling).
+                    time.sleep(delay)  # health: allow HX013 -- the delay is the behaviour under test
                 if override is not None:
                     status, body, extra_headers = override
                     self._send(status, body, extra_headers)
@@ -525,8 +528,7 @@ def test_input_gate_requires_both_human_lease_and_control_scope(monkeypatch, con
         ws = _OpenWs()
         task = asyncio.create_task(display._bridge(ws, _make_ticket_info(home, "desk-1", payload)))
         try:
-            while "allow" not in captured:
-                await asyncio.sleep(0.01)
+            await async_wait_until(lambda: "allow" in captured, what="bridge installed the filter")
             allowed = captured["allow"]()
             flt = rfb_filter.RfbClientFilter(captured["allow"])
             flt.feed(_HANDSHAKE)
@@ -573,13 +575,11 @@ def test_live_revocation_stops_input_within_250ms_and_closes_socket(monkeypatch,
         ws = _OpenWs()
         task = asyncio.create_task(display._bridge(ws, _make_ticket_info(home, "desk-1", payload)))
         try:
-            while "allow" not in captured:
-                await asyncio.sleep(0.005)
+            await async_wait_until(lambda: "allow" in captured, what="bridge installed the filter")
             assert captured["allow"]() is True
             t0 = asyncio.get_running_loop().time()
             consent_env.revoke("lease_rev", reason="human_has_control")
-            while captured["allow"]() and asyncio.get_running_loop().time() - t0 < 1.0:
-                await asyncio.sleep(0.005)
+            await async_wait_until(lambda: not captured["allow"](), timeout=1.0, interval=0.005)
             elapsed = asyncio.get_running_loop().time() - t0
             await asyncio.wait_for(task, timeout=1.0)
             leftover = {
@@ -620,12 +620,11 @@ def test_in_process_on_change_revocation_is_sticky(monkeypatch, consent_env):
         ws = _OpenWs()
         task = asyncio.create_task(display._bridge(ws, _make_ticket_info(home, "desk-1", payload)))
         try:
-            while "allow" not in captured:
-                await asyncio.sleep(0.005)
+            await async_wait_until(lambda: "allow" in captured, what="bridge installed the filter")
             assert captured["allow"]() is True
             # Even if B2 still reports live=True, in-process notify_revoked must stick.
             consent.notify_revoked("lease_onchange", "killswitch")
-            await asyncio.sleep(0.02)
+            await async_wait_until(lambda: not captured["allow"](), timeout=1.0)
             allowed_after = captured["allow"]()
             await asyncio.wait_for(task, timeout=1.0)
             return allowed_after, ws.closes
@@ -659,14 +658,12 @@ def test_hung_b2_fails_closed_within_250ms(monkeypatch, consent_env):
         ws = _OpenWs()
         task = asyncio.create_task(display._bridge(ws, _make_ticket_info(home, "desk-1", payload)))
         try:
-            while "allow" not in captured:
-                await asyncio.sleep(0.005)
+            await async_wait_until(lambda: "allow" in captured, what="bridge installed the filter")
             assert captured["allow"]() is True
             t0 = asyncio.get_running_loop().time()
             with consent_env.lock:
                 consent_env.delay_s = 0.6
-            while captured["allow"]() and asyncio.get_running_loop().time() - t0 < 1.0:
-                await asyncio.sleep(0.005)
+            await async_wait_until(lambda: not captured["allow"](), timeout=1.0, interval=0.005)
             return asyncio.get_running_loop().time() - t0
         finally:
             with consent_env.lock:
@@ -698,10 +695,10 @@ def test_expiry_stops_input_immediately(monkeypatch, consent_env):
         ws = _OpenWs()
         task = asyncio.create_task(display._bridge(ws, _make_ticket_info(home, "desk-1", payload)))
         try:
-            while "allow" not in captured:
-                await asyncio.sleep(0.005)
+            await async_wait_until(lambda: "allow" in captured, what="bridge installed the filter")
             assert captured["allow"]() is True
-            await asyncio.sleep(0.22)
+            # The lease TTL (0.18 s) is the behaviour: input must stop once it lapses.
+            await async_wait_until(lambda: not captured["allow"](), timeout=1.0)
             return captured["allow"]()
         finally:
             ws.finish.set()
@@ -712,3 +709,215 @@ def test_expiry_stops_input_immediately(monkeypatch, consent_env):
         allowed_after = asyncio.run(_run(home))
 
     assert allowed_after is False
+
+
+# --- Round 1 review regressions (sentinel): non-HTTP wire and trailing-newline acceptance ---------
+
+
+class _RawWireServer:
+    """Answers every connection with fixed bytes, then closes: a peer that is not speaking HTTP."""
+
+    def __init__(self, response: bytes) -> None:
+        self._response = response
+        self._sock = socket.socket()
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(4)
+        self.url = f"http://127.0.0.1:{self._sock.getsockname()[1]}"
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                conn, _ = self._sock.accept()
+            except OSError:
+                return
+            try:
+                conn.recv(65536)
+                conn.sendall(self._response)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+    def close(self) -> None:
+        try:
+            self._sock.close()  # unblocks accept() with OSError on every platform
+        except OSError:
+            pass
+        self._thread.join(timeout=5)
+
+
+_MALFORMED_STATUS_LINE = b"HTTP/junk not a status line\r\n\r\n"
+_INCOMPLETE_CHUNKED_BODY = (
+    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+    b"40\r\n{\"live\": true, "
+)
+
+
+@pytest.mark.parametrize(
+    ("response", "expected_code", "wire_fragment"),
+    [
+        (_MALFORMED_STATUS_LINE, "consent_upstream_error", "HTTP/junk"),
+        (_INCOMPLETE_CHUNKED_BODY, "consent_response_invalid", "IncompleteRead"),
+    ],
+    ids=["bad-status-line", "incomplete-read"],
+)
+def test_non_http_wire_fails_closed_without_leaking_wire_text(
+    monkeypatch, tmp_path, consent_env, caplog, response, expected_code, wire_fragment
+):
+    """``http.client.HTTPException`` is not an ``OSError``: uncaught, ``BadStatusLine`` escaped
+    ``verify_live_lease`` (its message quotes the raw wire bytes into the RPC error) and
+    ``IncompleteRead`` escaped ``_read_bounded_json``, which crashed ticket consumption and killed the
+    consent poller so the socket closed ``1000`` instead of ``4401``. Both must be refusals."""
+    from tui_gateway import server
+
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(runtime, "rfb_socket_path", lambda: tmp_path / "rfb.sock")
+    wire = _RawWireServer(response)
+    try:
+        monkeypatch.setenv("AISUITE_REMOTE_LIVE_LEASE_URL", wire.url)
+
+        verdict = consent.verify_live_lease(
+            lease_id="lease_live", tenant_id="acme", gateway_id="gw-acme"
+        )
+        assert (verdict.allowed, verdict.reason) == (False, expected_code)
+
+        params = {"lease_id": "lease_live", "tenant_id": "acme", "gateway_id": "gw-acme"}
+        resp = _observe(server, params)
+        assert resp["error"]["data"]["code"] == expected_code, resp
+        assert "ticket" not in json.dumps(resp)
+
+        # A ticket minted before the peer went bad must still be refused at consume, not raise.
+        stale = ws_tickets.mint_ticket(
+            user_id="display:v",
+            provider="bot-desktop",
+            extra={
+                "hermes_home": str(tmp_path),
+                "viewer_id": "v",
+                "lease_id": "lease_live",
+                "tenant_id": "acme",
+                "gateway_id": "gw-acme",
+                "lease_expires_at": time.time() + 60,
+                "consent_scopes": ["screen:view", "screen:control"],
+            },
+        )
+        assert display._consume_display_ticket(_WsParams(display_ticket=stale)) is None
+    finally:
+        wire.close()
+
+    assert wire_fragment not in json.dumps(resp)
+    assert wire_fragment not in caplog.text
+    with ws_tickets._lock:
+        assert ws_tickets._tickets == {}
+
+
+def test_escaping_poller_error_revokes_consent_and_closes_4401(monkeypatch, consent_env):
+    """A consent poller that dies leaves the cached decision "live" for the socket's whole lifetime.
+    An exception escaping the poll must revoke (4401) instead of falling through to the clean close."""
+    captured: dict[str, Any] = {}
+
+    class _Filter(rfb_filter.RfbClientFilter):
+        def __init__(self, allow_input):
+            super().__init__(allow_input)
+            captured["allow"] = allow_input
+
+    monkeypatch.setattr(rfb_filter, "RfbClientFilter", _Filter)
+
+    async def _run(home: str) -> tuple[bool, list[tuple[int, str]]]:
+        server = await _start_rfb_endpoint(monkeypatch, home)
+        lease.acquire("desk-1", profile_key=home)
+        payload = consent_env.put_lease("lease_poll_boom")
+        real_verify = consent.verify_live_lease
+        calls = {"n": 0}
+
+        def _verify_then_explode(**kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:  # the bridge's own entry check answers honestly
+                return real_verify(**kwargs)
+            raise RuntimeError("consent poller exploded")
+
+        monkeypatch.setattr(consent, "verify_live_lease", _verify_then_explode)
+        ws = _OpenWs()
+        task = asyncio.create_task(display._bridge(ws, _make_ticket_info(home, "desk-1", payload)))
+        try:
+            await async_wait_until(lambda: "allow" in captured, what="bridge installed the filter")
+            assert captured["allow"]() is True
+            await asyncio.wait_for(task, timeout=5.0)
+            return captured["allow"](), ws.closes
+        finally:
+            ws.finish.set()
+            if not task.done():
+                await task
+            await _close_rfb_endpoint(server)
+
+    with tempfile.TemporaryDirectory() as home:
+        allowed_after, closes = asyncio.run(_run(home))
+
+    assert allowed_after is False
+    assert any(code == 4401 for code, _ in closes), closes
+
+
+@pytest.mark.parametrize("raw", ["lease_live\n", "lease_live\r\n", "acme\n", "gw-acme\n"])
+def test_identifier_rejects_trailing_newline(raw):
+    """``$`` with ``.match()`` accepts a trailing newline; an identifier is not "everything before \\n"."""
+    assert consent._validate_identifier(raw) is None
+
+
+def test_identifier_still_accepts_the_contract_shapes():
+    for ok in ("lease_live", "lease_0123456789abcdef", "gw-acme", "acme", "t.1:2"):
+        assert consent._validate_identifier(ok) == ok
+
+
+def test_ticket_binding_rejects_trailing_newline():
+    now = time.time()
+    base = {
+        "lease_id": "lease_live",
+        "tenant_id": "acme",
+        "gateway_id": "gw-acme",
+        "lease_expires_at": now + 60,
+    }
+    assert consent.extract_ticket_binding(base, now=now) is not None
+    for key in ("lease_id", "tenant_id", "gateway_id"):
+        info = {**base, key: base[key] + "\n"}
+        assert consent.extract_ticket_binding(info, now=now) is None, key
+
+
+@pytest.mark.parametrize("reason", ["killswitch\n", "killswitch\r\n", "Killswitch", "kill switch", "x" * 49])
+def test_notify_revoked_drops_unsafe_reason(reason):
+    seen: list[tuple[str, bool, str]] = []
+    off = consent.on_change(lambda lid, live, why: seen.append((lid, live, why)))
+    try:
+        consent.notify_revoked("lease_x", reason)
+    finally:
+        off()
+    assert seen == [("lease_x", False, "consent_revoked")]
+
+
+def test_notify_revoked_keeps_a_safe_reason():
+    seen: list[tuple[str, bool, str]] = []
+    off = consent.on_change(lambda lid, live, why: seen.append((lid, live, why)))
+    try:
+        consent.notify_revoked("lease_x", "killswitch")
+    finally:
+        off()
+    assert seen == [("lease_x", False, "killswitch")]
+
+
+def test_upstream_409_reason_with_trailing_newline_is_not_echoed(monkeypatch, tmp_path, consent_env):
+    """The 409 refusal reason becomes the RPC error code, so an unsafe one must not be passed through."""
+    from tui_gateway import server
+
+    monkeypatch.setattr(runtime, "rfb_socket_path", lambda: tmp_path / "rfb.sock")
+    consent_env.put_lease("lease_ok")
+    params = {"lease_id": "lease_ok", "tenant_id": "acme", "gateway_id": "gw-acme"}
+    try:
+        consent_env.override_response = (409, {"detail": {"reason": "killswitch\n"}}, {})
+        assert _observe(server, params)["error"]["data"]["code"] == "consent_not_live"
+
+        consent_env.override_response = (409, {"detail": {"reason": "killswitch"}}, {})
+        assert _observe(server, params)["error"]["data"]["code"] == "killswitch"
+    finally:
+        consent_env.override_response = None
+
