@@ -155,13 +155,32 @@ def _(rid, params: dict) -> dict:
     from hermes_constants import get_hermes_home
     from hermes_cli.dashboard_auth.ws_tickets import mint_ticket
     from hermes_cli.web_session_sockets import admission_of
-    from bots.desktop import runtime as _bd_runtime
+    from bots.desktop import consent as _bd_consent, runtime as _bd_runtime
     try:
+        # In support mode verify consent before probing runtime state or minting a ticket so a
+        # caller without a live, correctly bound lease gets neither a ticket nor a runtime oracle.
+        consent_extra: dict[str, object] = {}
+        if _bd_consent.consent_required():
+            verdict = _bd_consent.verify_live_lease(
+                lease_id=params.get("lease_id"),
+                tenant_id=params.get("tenant_id"),
+                gateway_id=params.get("gateway_id"),
+            )
+            if not verdict.allowed:
+                return _err(
+                    rid,
+                    _DISPLAY_ERR,
+                    f"consent lease refused: {verdict.reason}",
+                    data={"code": verdict.reason},
+                )
+            consent_extra = verdict.ticket_extra()
         # The bridge dials either the host RFB socket or the sandbox relay; neither exists before start.
         if _bd_runtime.rfb_socket_path() is None and not _bd_runtime.sandbox_screen_running():
             return _err(rid, _DISPLAY_ERR, "this profile's Bot Desktop is not running; call display.start first")
         viewer_id = _mint_viewer_id(str(params.get("viewer_id") or "").strip())
-        extra = {"hermes_home": str(get_hermes_home()), "viewer_id": viewer_id}
+        extra: dict[str, object] = {"hermes_home": str(get_hermes_home()), "viewer_id": viewer_id}
+        if consent_extra:
+            extra.update(consent_extra)
         # A viewer a browser tab opens watches and can drive this screen: it signs out with that tab,
         # so the ticket carries the credential digest the tab's socket was admitted with.
         if (admitted := admission_of(getattr(current_transport(), "ws", None))) is not None:
