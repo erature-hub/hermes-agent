@@ -101,6 +101,9 @@ method("display.stop", params=DisplayStopParams, result=DisplayStopResult,
 
 class DisplayObserveParams(ProfileParams):
     viewer_id: str | None = None  # an id THIS connection minted earlier keeps its identity across a reconnect
+    lease_id: str | None = None  # consent lease id required when HERMES_DISPLAY_CONSENT_REQUIRED is enabled
+    tenant_id: str | None = None  # tenant binding verified against the live-lease endpoint
+    gateway_id: str | None = None  # gateway binding verified against the live-lease endpoint
 
 
 class DisplayObserveResult(DisplayStatus):

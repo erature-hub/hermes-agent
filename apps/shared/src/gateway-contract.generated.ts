@@ -1474,6 +1474,9 @@ export interface DisplayStopResult {
 export interface DisplayObserveParams {
   profile?: string | null
   viewer_id?: string | null
+  lease_id?: string | null
+  tenant_id?: string | null
+  gateway_id?: string | null
 }
 export interface DisplayObserveResult {
   profile: string

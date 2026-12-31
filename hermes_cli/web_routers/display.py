@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -42,6 +43,8 @@ _CLOSE_BAD_TICKET = 4401
 _CLOSE_NOT_ALLOWED = 4403
 _CLOSE_PROTOCOL = 1003
 _LEASE_REFRESH_S = 0.25
+_CONSENT_POLL_S = 0.10
+_CLOSE_CONSENT_REVOKED = 4401
 
 
 def _should_evict(held: dict, lease, viewer_id: str) -> bool:
@@ -60,6 +63,7 @@ def _should_evict(held: dict, lease, viewer_id: str) -> bool:
 
 
 def _consume_display_ticket(ws: WebSocket) -> Optional[dict]:
+    from bots.desktop import consent as _bd_consent
     from hermes_cli.dashboard_auth.ws_tickets import TicketInvalid, consume_ticket
     ticket = ws.query_params.get("display_ticket", "")
     if not ticket:
@@ -70,6 +74,23 @@ def _consume_display_ticket(ws: WebSocket) -> Optional[dict]:
         return None
     if info.get("provider") != "bot-desktop" or not info.get("hermes_home"):
         return None
+    if _bd_consent.consent_required():
+        binding = _bd_consent.extract_ticket_binding(info)
+        if binding is None:
+            return None
+        lease_id, tenant_id, gateway_id, ticket_exp = binding
+        verdict = _bd_consent.verify_live_lease(
+            lease_id=lease_id,
+            tenant_id=tenant_id,
+            gateway_id=gateway_id,
+        )
+        if not verdict.allowed:
+            return None
+        info = {
+            **info,
+            "lease_expires_at": min(ticket_exp, verdict.expires_at),
+            "consent_scopes": list(verdict.scopes),
+        }
     return info
 
 
@@ -84,9 +105,9 @@ async def display_ws(ws: WebSocket) -> None:
         await ws.close(code=_CLOSE_NOT_ALLOWED)
         return
     await ws.accept()
-    info = _consume_display_ticket(ws)
+    info = await asyncio.to_thread(_consume_display_ticket, ws)
     if info is None:
-        await ws.close(code=_CLOSE_BAD_TICKET, reason="display ticket missing, expired or used")
+        await ws.close(code=_CLOSE_BAD_TICKET, reason="display ticket missing, expired, used or consent not live")
         return
     if _signed_out(ws, info):
         await ws.close(code=_CLOSE_BAD_TICKET, reason="Signed out")
@@ -140,14 +161,46 @@ async def _open_rfb(profile_home: Path):
 
 async def _bridge(ws: WebSocket, info: dict) -> None:
     """Pump RFB bytes between the viewer socket (already accepted) and THIS profile's Xvnc, gated by
-    the lease."""
+    the lease (and the consent lease when ``HERMES_DISPLAY_CONSENT_REQUIRED`` is enabled)."""
     from hermes_constants import hermes_home_key
-    from bots.desktop import lease as _lease
+    from bots.desktop import consent as _bd_consent, lease as _lease
     from bots.desktop.rfb_filter import RfbClientFilter
 
     profile_home = str(info["hermes_home"])
     profile_key = hermes_home_key(profile_home)
     viewer_id = str(info.get("viewer_id") or info.get("user_id") or "viewer")
+    loop = asyncio.get_running_loop()
+
+    consent_on = _bd_consent.consent_required()
+    consent_lease_id = ""
+    consent_tenant_id = ""
+    consent_gateway_id = ""
+    consent = {"live": True, "allowed_input": True, "at": loop.time(), "expires_at": float("inf")}
+    consent_revoked = asyncio.Event()
+    if consent_on:
+        binding = _bd_consent.extract_ticket_binding(info)
+        if binding is None:
+            await ws.close(code=_CLOSE_CONSENT_REVOKED, reason="consent lease not live")
+            return
+        consent_lease_id, consent_tenant_id, consent_gateway_id, consent_ticket_exp = binding
+        checked_at = loop.time()
+        initial = await asyncio.to_thread(
+            _bd_consent.verify_live_lease,
+            lease_id=consent_lease_id,
+            tenant_id=consent_tenant_id,
+            gateway_id=consent_gateway_id,
+            timeout_s=_bd_consent.REFRESH_TIMEOUT_S,
+        )
+        if not initial.allowed:
+            await ws.close(code=_CLOSE_CONSENT_REVOKED, reason="consent lease not live")
+            return
+        consent = {
+            "live": True,
+            "allowed_input": initial.may_control,
+            "at": checked_at,
+            "expires_at": min(consent_ticket_exp, initial.expires_at),
+        }
+
     try:
         reader, writer, relay = await _open_rfb(Path(profile_home))
     except OSError as exc:
@@ -155,23 +208,44 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         await ws.close(code=_CLOSE_DESKTOP_GONE, reason="Bot Desktop is not running")
         return
 
-    loop = asyncio.get_running_loop()
     evicted = asyncio.Event()
     held = {"ever": _lease.viewer_may_send_input(viewer_id, profile_key=profile_home)}
+
+    def _consent_allows_input(now_mono: float) -> bool:
+        if not consent_on:
+            return True
+        return (
+            consent["live"]
+            and consent["allowed_input"]
+            and (now_mono - consent["at"]) <= _LEASE_REFRESH_S
+            and time.time() < consent["expires_at"]
+        )
+
     # Input gate cache: reading lease.json per client message (a stat + read on the event loop for
     # every pointer move) is replaced by a decision refreshed on this process's on_change callback
     # and by a file re-read at most every _LEASE_REFRESH_S, so another process's takeover still lands.
-    allowed = {"input": held["ever"], "at": loop.time()}
+    # In consent mode the decision is the AND of Hermes's human lease and a fresh live consent lease
+    # carrying ``screen:control``.
+    allowed = {"input": held["ever"] and _consent_allows_input(loop.time()), "at": loop.time()}
 
     def _refresh_allowed(lease=None) -> None:
         if lease is None:
             lease = _lease.get(profile_key=profile_home)
-        allowed["input"] = lease.holder == _lease.HUMAN and lease.viewer_id == viewer_id
-        allowed["at"] = loop.time()
+        now_mono = loop.time()
+        allowed["input"] = (
+            lease.holder == _lease.HUMAN
+            and lease.viewer_id == viewer_id
+            and _consent_allows_input(now_mono)
+        )
+        allowed["at"] = now_mono
 
     def _may_send_input() -> bool:
-        if loop.time() - allowed["at"] > _LEASE_REFRESH_S:
+        now_mono = loop.time()
+        if now_mono - allowed["at"] > _LEASE_REFRESH_S:
             _refresh_allowed()
+        if consent_on and not _consent_allows_input(now_mono):
+            allowed["input"] = False
+            return False
         return allowed["input"]
 
     def _on_lease(key: str, lease) -> None:
@@ -181,6 +255,20 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         if _should_evict(held, lease, viewer_id):
             loop.call_soon_threadsafe(evicted.set)
     unsubscribe = _lease.on_change(_on_lease)
+
+    def _revoke_consent() -> None:
+        consent["live"] = False
+        consent["allowed_input"] = False
+        _refresh_allowed()
+        consent_revoked.set()
+
+    def _on_consent(changed_lease_id: str, live: bool, _reason: str) -> None:
+        if not consent_on or changed_lease_id != consent_lease_id:
+            return
+        if not live:
+            loop.call_soon_threadsafe(_revoke_consent)
+
+    unsubscribe_consent = _bd_consent.on_change(_on_consent) if consent_on else (lambda: None)
 
     rfb_filter = RfbClientFilter(_may_send_input)
 
@@ -231,8 +319,53 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         await evicted.wait()
         await ws.close(code=_CLOSE_CONTROL_TAKEN, reason="control-taken")
 
+    async def watch_consent_revocation() -> None:
+        await consent_revoked.wait()
+        await ws.close(code=_CLOSE_CONSENT_REVOKED, reason="consent lease not live")
+
+    async def poll_consent() -> None:
+        poll_s = min(_CONSENT_POLL_S, _LEASE_REFRESH_S / 2)
+        while not consent_revoked.is_set():
+            remaining = poll_s - (loop.time() - consent["at"])
+            await asyncio.sleep(max(0.01, remaining))
+            if consent_revoked.is_set() or not consent["live"]:
+                break
+            if time.time() >= consent["expires_at"]:
+                _revoke_consent()
+                break
+            checked_at = loop.time()
+            try:
+                verdict = await asyncio.to_thread(
+                    _bd_consent.verify_live_lease,
+                    lease_id=consent_lease_id,
+                    tenant_id=consent_tenant_id,
+                    gateway_id=consent_gateway_id,
+                    timeout_s=_bd_consent.REFRESH_TIMEOUT_S,
+                )
+            except Exception:  # health: allow BLE001 -- a poller that dies would freeze the lease as live
+                # The cached decision is only as good as the next poll: if this loop dies the socket
+                # would keep ``consent["live"]`` True for its whole lifetime and never revoke. Treat
+                # any escaping error as a revocation so the failure is a 4401, never a silent fail-open.
+                _log.debug("display ws: consent poller failed closed", exc_info=True)
+                _revoke_consent()
+                break
+            # Never let an in-flight live=True response undo an earlier revocation.
+            if consent_revoked.is_set() or not consent["live"]:
+                break
+            if not verdict.allowed:
+                _revoke_consent()
+                break
+            consent["allowed_input"] = verdict.may_control
+            consent["at"] = checked_at
+            consent["expires_at"] = min(consent["expires_at"], verdict.expires_at)
+            _refresh_allowed()
+        await ws.close(code=_CLOSE_CONSENT_REVOKED, reason="consent lease not live")
+
     tasks = [asyncio.create_task(rfb_to_ws()), asyncio.create_task(ws_to_rfb()),
              asyncio.create_task(watch_eviction())]
+    if consent_on:
+        tasks.append(asyncio.create_task(watch_consent_revocation()))
+        tasks.append(asyncio.create_task(poll_consent()))
     try:
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for t in pending:
@@ -246,6 +379,7 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
                 _log.debug("display ws ended: %r", exc)
     finally:
         unsubscribe()
+        unsubscribe_consent()
         writer.close()
         try:
             await writer.wait_closed()
@@ -259,6 +393,9 @@ async def _bridge(ws: WebSocket, info: dict) -> None:
         if viewer_closed.is_set() and _lease.viewer_may_send_input(viewer_id, profile_key=profile_home):
             _lease.release(viewer_id, profile_key=profile_home)
         try:
-            await ws.close()
+            if consent_revoked.is_set():
+                await ws.close(code=_CLOSE_CONSENT_REVOKED, reason="consent lease not live")
+            else:
+                await ws.close()
         except Exception:  # already closed by the peer or by an eviction
             pass
