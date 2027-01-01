@@ -278,7 +278,7 @@ def test_the_guard_scopes_the_ledger_to_each_profile_home(home, tmp_path, monkey
     which is the whole failure it exists to prevent. This test pins the scoping that makes the
     per-profile scan real: the ledger is read with EACH profile's home active, in turn.
     """
-    import cron.executions as executions
+    from cron import executions
     from cron.jobs import use_cron_store
 
     served = tmp_path / "profiles" / "vox"

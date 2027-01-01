@@ -70,9 +70,9 @@ async def mattermost(tmp_path, monkeypatch):
         events.append(event)
     adapter.handle_message = capture
 
-    async def dm(post_id, user_id, file_sizes, props=None):
+    async def dm(post_id, user_id, file_sizes, props=None, message="see attached"):
         sizes.update(file_sizes)
-        post = {"id": post_id, "user_id": user_id, "channel_id": "dm_chan", "message": "see attached",
+        post = {"id": post_id, "user_id": user_id, "channel_id": "dm_chan", "message": message,
                 "file_ids": list(file_sizes), "props": props or {}}
         await adapter._handle_ws_event({"event": "posted", "data": {
             "channel_type": "D", "sender_name": "@someone", "post": json.dumps(post)}})
@@ -102,7 +102,7 @@ async def test_bot_admitted_by_allow_bots_keeps_its_attachments(mattermost, monk
     monkeypatch.setenv("MATTERMOST_ALLOW_BOTS", "all")
     dm, hits = mattermost
 
-    event = await dm("p4", "peer_bot", {"bot_doc": 1024}, props={"from_bot": "true"})
+    event = await dm("p4", "peer_bot", {"bot_doc": 1024}, props={"from_bot": "true"}, message="see attached @bot")
 
     assert event.source.is_bot
     assert len(event.media_urls) == 1
