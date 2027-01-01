@@ -210,7 +210,7 @@ def test_explicit_unblock_releases_the_park(kanban_home: Path) -> None:
         kb.link_tasks(conn, parent_id, child_id)
         assert kb.get_task(conn, child_id).status in ("blocked", "review")
 
-        assert kb.unblock_task(conn, child_id)
+        assert kb.unblock_task(conn, child_id, force=True)
         released = kb.get_task(conn, child_id)
         assert released.status == "todo", (
             "the release lands the card in 'todo' — its parent is still open"

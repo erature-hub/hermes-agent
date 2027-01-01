@@ -535,6 +535,12 @@ KANBAN_UNBLOCK_SCHEMA = _schema(
     ),
     {
         "task_id": _prop("string", "Blocked task id to move to ready or parent-gated todo."),
+        "force": _prop(
+            "boolean",
+            "Operator override for a human-parked or [GATE]/[LOCK] card. "
+            "Default false: a wave must never release a lock or a pending "
+            "human decision.",
+        ),
     },
     ["task_id"],
 )

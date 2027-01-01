@@ -810,7 +810,11 @@ def test_unblock_happy_path(monkeypatch, worker_env):
         conn.close()
 
     from tools import kanban_tools as kt
-    out = kt._handle_unblock({"task_id": tid})
+    # A worker block is an event-log park: an ordinary (wave) unblock must
+    # refuse it; the orchestrator's explicit release passes force.
+    refused = json.loads(kt._handle_unblock({"task_id": tid}))
+    assert "human-parked" in refused["error"]
+    out = kt._handle_unblock({"task_id": tid, "force": True})
     d = json.loads(out)
     assert d["ok"] is True
     assert d["status"] == "ready"
